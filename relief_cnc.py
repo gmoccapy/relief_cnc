@@ -1098,7 +1098,7 @@ def write_gcode(path, ops, s, m, grid, src_name):
     return total
 
 
-def write_stl(path, grid, base, step=1):
+def write_stl(path, grid, base, step=1, ascii=False):
     """Geschlossener (wasserdichter) Körper: Relief + Seiten + Boden.
     Bei einer Grundform (Maske) folgen Sockel und Seitenwände deren Umriss."""
     step = max(1, int(step))
@@ -1143,9 +1143,21 @@ def write_stl(path, grid, base, step=1):
     data = np.zeros(len(T), dtype=dt)
     data["n"] = n
     data["v"] = T
+    if ascii:
+        # Text-STL: größer, wird aber von praktisch jedem Programm gelesen
+        rows = np.hstack((n, T.reshape(-1, 9))).astype(np.float64)
+        fmt_facet = ("facet normal %.6e %.6e %.6e\n outer loop\n"
+                     "  vertex %.6e %.6e %.6e\n  vertex %.6e %.6e %.6e\n"
+                     "  vertex %.6e %.6e %.6e\n endloop\nendfacet\n")
+        with open(path, "w", encoding="ascii") as f:
+            f.write("solid relief\n")
+            for k in range(0, len(rows), 20000):
+                f.write("".join(fmt_facet % tuple(r) for r in rows[k:k + 20000]))
+            f.write("endsolid relief\n")
+        return len(T)
     with open(path, "wb") as f:
-        hdr = ("%s relief %sx%s mm" % (APP_NAME, fmt(grid.width), fmt(grid.height))).encode()
-        f.write(hdr[:80].ljust(80, b" "))
+        hdr = b"binary STL - ReliefCNC"
+        f.write(hdr.ljust(80, b" "))
         f.write(np.uint32(len(T)).tobytes())
         f.write(data.tobytes())
     return len(T)
@@ -1199,6 +1211,7 @@ PAGES = [
                                                   ("bottom", "Werkstückunterseite")]),
         ("_h", "STL"),
         ("stl_step", "STL-Ausdünnung (jeder n-te Punkt)", "int", 1, 1, 50, 1, 0),
+        ("stl_ascii", "STL als Text (ASCII) speichern", "bool", False),
     ]),
     ("Schruppen", [
         ("r_enable", "Schruppen aktiv", "bool", True),
@@ -2086,7 +2099,7 @@ class ReliefApp(Gtk.Window):
             path = self.ask_save("STL speichern", base + "_relief.stl", "*.stl")
             if path:
                 try:
-                    n = write_stl(path, self.grid, s["base"], s["stl_step"])
+                    n = write_stl(path, self.grid, s["base"], s["stl_step"], s["stl_ascii"])
                     self.set_status("STL gespeichert: %s (%d Dreiecke)" % (path, n))
                 except Exception as e:
                     self.error("STL konnte nicht gespeichert werden:\n%s" % e)

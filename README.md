@@ -82,4 +82,6 @@ ein- und ausblenden. Die Eilgänge zeigen den Weg aller berechneten Bearbeitunge
   höchsten Stelle dazwischen.
 * Punktreduktion mit fester Z-Toleranz, `G64 P…` für flüssige Bahnsteuerung.
 * STL-Ausgabe als geschlossener, wasserdichter Körper mit Sockel.
+  Wahlweise binär (klein) oder als Text/ASCII (größer, aber von praktisch jedem Programm lesbar).
+  Mit „STL-Ausdünnung“ 2 wird die Datei etwa viermal kleiner.
 * Die Einstellungen werden in `~/.config/relief-cnc/settings.json` gespeichert.
