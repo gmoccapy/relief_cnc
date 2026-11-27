@@ -43,6 +43,11 @@ python3 relief_cnc.py [bild.png]
    * *Weißer Hintergrund weg*: helle Flächen, die mit dem Bildrand verbunden sind, werden
      weggeschnitten. Weiße Schrift innerhalb der Form bleibt erhalten. Die Schwelle legt fest,
      was als „weiß“ gilt.
+     Mit **„Innere weiße Flächen als Loch“** werden auch ganz umschlossene weiße Flächen ab der
+     „Loch-Mindestgröße“ entfernt, z. B. das Loch einer Anhänger-Lasche. Kleinere weiße Flächen
+     (z. B. Schrift) bleiben erhalten. Bei „Weißer Hintergrund weg“ und „Aus Transparenz“ wird
+     das Raster auf das Werkstück zugeschnitten. Nullpunkt und Maße beziehen sich dann auf das
+     Werkstück, die Statuszeile zeigt dessen Größe. Breite/Höhe gelten weiterhin für das ganze Bild.
    * *Aus Transparenz*: transparente Bildbereiche liegen außerhalb (PNG mit Alphakanal).
    * *Aus DXF-Datei*: Die Form kommt aus einer DXF-Zeichnung (z. B. Schlüsselanhänger).
      Innenkonturen wie das Loch für den Ring werden zu echten Löchern (Gerade-Ungerade-Regel).

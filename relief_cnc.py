@@ -166,12 +166,18 @@ def compute_mask(a, alpha, s, rx, ry):
             return None
         m = alpha >= 0.5
     else:   # "white": heller Hintergrund, der mit dem Bildrand verbunden ist
-        bg = a >= s["bg_thresh"]
+        white = a >= s["bg_thresh"]
+        bg = white
         if ndi is not None:
-            lab, _ = ndi.label(bg)
+            lab, nlab = ndi.label(white)
             edge = np.unique(np.concatenate((lab[0], lab[-1], lab[:, 0], lab[:, -1])))
             edge = edge[edge > 0]
             bg = np.isin(lab, edge)
+            if s["bg_holes"] and nlab:
+                # eingeschlossene weiße Flächen ab Mindestgröße ebenfalls entfernen (Löcher)
+                area = ndi.sum(np.ones_like(lab), lab, np.arange(1, nlab + 1)) * rx * ry
+                big = np.nonzero(area >= s["bg_hole_min"])[0] + 1
+                bg |= np.isin(lab, big)
         m = ~bg
     if shape in ("white", "alpha") and s["shrink"] > 0 and m.any() and not m.all():
         m = m & (chamfer_distance(~m, rx, ry) > s["shrink"] - 1e-9)
@@ -526,6 +532,18 @@ def build_heightmap(gray, s, alpha=None):
     rmin = min(W / (nx - 1), H / (ny - 1))
     mask = compute_mask(a, alpha, s, W / (nx - 1), H / (ny - 1)) if dxf_mask is None \
         else (dxf_mask if dxf_mask.any() else None)
+    if mask is not None and s["shape"] in ("white", "alpha"):
+        # Raster auf das Werkstück zuschneiden (1 Punkt Rand): Nullpunkt und Maße
+        # beziehen sich dann auf das Werkstück statt auf das ganze Bild
+        rx0, ry0 = W / (nx - 1), H / (ny - 1)
+        rows = np.nonzero(mask.any(axis=1))[0]
+        cols = np.nonzero(mask.any(axis=0))[0]
+        i0, i1 = max(0, rows[0] - 1), min(ny - 1, rows[-1] + 1)
+        j0, j1 = max(0, cols[0] - 1), min(nx - 1, cols[-1] + 1)
+        sl = (slice(i0, i1 + 1), slice(j0, j1 + 1))
+        a, src, mask = a[sl], src[sl], mask[sl]
+        ny, nx = a.shape
+        W, H = (nx - 1) * rx0, (ny - 1) * ry0
     if mask is not None:
         a = fill_outside(a, mask)
     if s["median"] > 0:                       # Entrauschen: entfernt Einzelspitzen
@@ -1039,6 +1057,27 @@ def marching_loops(f):
         if len(loop) >= 3:
             loops.append(np.array(loop))
     return loops
+
+
+def contour_warnings(grid, s):
+    """Hinweise zur Kontur, z. B. Löcher, in die der Konturfräser nicht passt."""
+    if ndi is None:
+        return []
+    off = s["c_dia"] / 2 + s["c_offset"]
+    g = padded_grid(grid, off + 2.0)
+    lab, n = ndi.label(~g.mask)
+    if n < 2:
+        return []
+    sd = signed_distance(g.mask, g.rx, g.ry)
+    outer = lab[0, 0]
+    small = 0
+    for l in range(1, n + 1):
+        if l != outer and sd[lab == l].max() <= off:
+            small += 1
+    if small:
+        return ["%d Loch/Löcher zu klein für Konturfräser Ø %s mm – werden nicht gefräst"
+                % (small, fmt(s["c_dia"]))]
+    return []
 
 
 def contour_paths(grid, s, m, progress):
@@ -1725,6 +1764,8 @@ PAGES = [
         ("img_dx", "Bild versetzen X [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
         ("img_dy", "Bild versetzen Y [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
         ("bg_thresh", "Schwelle weißer Hintergrund", "num", 0.92, 0.5, 1.0, 0.01, 2),
+        ("bg_holes", "Innere weiße Flächen als Loch", "bool", False),
+        ("bg_hole_min", "Loch-Mindestgröße [mm²]", "num", 5.0, 0.1, 10000, 1, 1),
         ("shrink", "Umriss verkleinern [mm]", "num", 0.3, 0, 20, 0.1, 2),
         ("_h", "Nullpunkt"),
         ("origin", "Nullpunkt XY", "combo", "ll", [("ll", "Unten links"), ("center", "Mitte")]),
@@ -1805,7 +1846,7 @@ PAGES = [
     ]),
 ]
 
-RELIEF_KEYS = {"shape", "bg_thresh", "shrink", "circle_d", "img_dx", "img_dy", "dxf_file", "dxf_scale",
+RELIEF_KEYS = {"shape", "bg_thresh", "bg_holes", "bg_hole_min", "shrink", "circle_d", "img_dx", "img_dy", "dxf_file", "dxf_scale",
                "width", "height", "res", "depth", "invert", "normalize", "gamma",
                "blur", "mirror", "origin", "median", "slope", "slope_mode"}
 MACHINE_KEYS = ("safe_z", "clearance", "tol", "rapid", "g64", "g43",
@@ -1983,6 +2024,9 @@ class ReliefApp(Gtk.Window):
                      "in Z-Stufen; flache Flächen werden zusätzlich gerastert.\n"
                      "Umrissparallel: Ringbahnen parallel zum äußeren Umriss.",
             "f_zstep": "Z-Abstand zwischen zwei Höhenlinien. Kleiner = feiner, aber länger.",
+            "bg_holes": "Weiße Flächen, die ganz vom Motiv umschlossen sind (z. B. das Loch einer\n"
+                        "Anhänger-Lasche), werden ebenfalls entfernt und damit zu Löchern.\n"
+                        "Kleinere Flächen als die Mindestgröße (z. B. weiße Schrift) bleiben erhalten.",
             "circle_d": "Durchmesser des runden Sockels. 0 = so groß, dass das ganze Bild hineinpasst.",
         }
         for k, t in tips.items():
@@ -2159,6 +2203,8 @@ class ReliefApp(Gtk.Window):
                 self.widgets[k][0].set_sensitive(s["f_enable"] and s["f_dir"] == "waterline")
         if "bg_thresh" in self.widgets:
             self.widgets["bg_thresh"][0].set_sensitive(s["shape"] == "white")
+            self.widgets["bg_holes"][0].set_sensitive(s["shape"] == "white")
+            self.widgets["bg_hole_min"][0].set_sensitive(s["shape"] == "white" and s["bg_holes"])
             self.widgets["shrink"][0].set_sensitive(s["shape"] in ("white", "alpha"))
             self.widgets["circle_d"][0].set_sensitive(s["shape"] == "circle")
             for k in ("img_dx", "img_dy"):
@@ -2260,6 +2306,10 @@ class ReliefApp(Gtk.Window):
                 self.set_status(msg)
             except Exception:
                 pass
+        if s["shape"] in ("white", "alpha") and g.mask is not None:
+            self.set_status("Werkstück %s × %s mm (aus Bild %s × %s mm), Tiefe %s mm, Raster %d × %d"
+                            % (fmt(g.width), fmt(g.height), fmt(s["width"]), fmt(s["height"]),
+                               fmt(s["depth"]), g.nx, g.ny))
         if s["shape"] == "alpha" and self.alpha is None:
             self.set_status("Das Bild hat keine Transparenz – Grundform „Aus Transparenz“ "
                             "wirkt nicht. Tipp: „Weißer Hintergrund weg“ verwenden.")
@@ -2599,7 +2649,7 @@ class ReliefApp(Gtk.Window):
                         op = dict(name="Kontur", tool_no=s["c_toolno"],
                                   tool=tool_desc("flat", s["c_dia"]),
                                   rpm=s["c_rpm"], feed=s["c_feed"], plunge=s["c_plunge"],
-                                  polys=polys)
+                                  polys=polys, warn=contour_warnings(grid, s))
                     else:
                         polys = finishing_paths(grid, s, m, sub)
                         op = dict(name="Schlichten", tool_no=s["f_toolno"],
@@ -2650,6 +2700,7 @@ class ReliefApp(Gtk.Window):
                 npts = sum(len(p.pts) for p in op["polys"])
                 parts.append("%s: %d Züge, %d Punkte, ca. %d min"
                              % (op["name"], len(op["polys"]), npts, round(op["minutes"])))
+                parts += ["⚠ " + w for w in op.get("warn", [])]
         if parts:
             self.set_status("  |  ".join(parts))
 
@@ -2726,6 +2777,7 @@ class ReliefApp(Gtk.Window):
     # ---------- Diverses ----------
     def set_status(self, text):
         self.status.set_text(text)
+        self.status.set_tooltip_text(text.replace("  |  ", "\n"))
         return False
 
     def error(self, text):
