@@ -50,10 +50,19 @@ python3 relief_cnc.py [bild.png]
    „Z-Überhöhung“ wirkt nur auf die Anzeige. Nach „Werkzeugwege berechnen“ werden Schrupp-,
    Schlichtbahnen und Eilgänge auch in der 3D-Ansicht eingezeichnet und drehen mit (die Bahnen
    liegen immer obenauf; verdeckte Teile werden nicht ausgeblendet).
+   Reiter **Kontur** (optional, standardmäßig aus): schneidet das Teil entlang der Außenkontur
+   aus, also entlang des Umrisses der Grundform oder des Rechtecks. Die Bahn liegt um den
+   Fräserradius plus Aufmaß außerhalb. Die Kontur wird in Zustellungen bis zur Materialdicke
+   (Relieftiefe + Sockeldicke) plus Durchstich gefräst, wahlweise im Gleich- oder Gegenlauf.
+   Haltestege (Anzahl, Breite, Höhe ab Unterseite) halten das Teil fest. Innenkonturen
+   (Löcher) werden vor der Außenkontur gefräst.
 4. **Werkzeugwege berechnen**: Die Bahnen werden in der Vorschau angezeigt, zusammen mit der
    geschätzten Laufzeit.
-5. **Exportieren**: STL, G-Code Schruppen, G-Code Schlichten oder beides in einer Datei
-   (mit `T… M6`-Werkzeugwechsel).
+5. **Exportieren**: STL, G-Code Schruppen, Schlichten, Kontur oder alles in einer Datei
+   (mit `T… M6`-Werkzeugwechsel, Reihenfolge Schruppen → Schlichten → Kontur).
+
+In der Vorschau lassen sich Schrupp-, Schlicht- und Konturbahnen sowie die Eilgänge einzeln
+ein- und ausblenden. Die Eilgänge zeigen den Weg aller berechneten Bearbeitungen.
 
 ## Technik
 

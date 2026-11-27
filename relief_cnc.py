@@ -497,6 +497,35 @@ def simplify(pts, tol):
     return p[keep]
 
 
+def simplify3d(pts, tol):
+    """Punktreduktion mit echtem 3D-Abstand (für Konturen, die in XY gekrümmt sind)."""
+    m = len(pts)
+    if m < 3:
+        return pts
+    keep = np.zeros(m, bool)
+    keep[0] = keep[-1] = True
+    stack = [(0, m - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b - a < 2:
+            continue
+        seg = pts[b] - pts[a]
+        L = np.linalg.norm(seg)
+        v = pts[a + 1:b] - pts[a]
+        if L < 1e-12:
+            dist = np.linalg.norm(v, axis=1)
+        else:
+            t = np.clip(v @ seg / (L * L), 0, 1)
+            dist = np.linalg.norm(v - t[:, None] * seg, axis=1)
+        k = int(np.argmax(dist))
+        if dist[k] > tol:
+            mid = a + 1 + k
+            keep[mid] = True
+            stack.append((a, mid))
+            stack.append((mid, b))
+    return pts[keep]
+
+
 def line_indices(grid, direction, stepover):
     """Liefert Liste von (I, J)-Indexarrays je Rasterbahn."""
     lines = []
@@ -569,21 +598,178 @@ def cam_grid(grid, band, margin=0.0):
     Liefert (Grid, erlaubte Werkzeugmittelpunkte oder None)."""
     if grid.mask is None:
         return grid, None
+    g = padded_grid(grid, band + margin)
+    dist = chamfer_distance(g.mask, grid.rx, grid.ry)
+    g.z[dist > band] = 0.0
+    return g, dist <= band
+
+
+def padded_grid(grid, pad_mm):
+    """Kopie des Rasters, ringsum um pad_mm erweitert (außen: Maske False,
+    Höhe = Relieftiefe). Weltkoordinaten bleiben unverändert."""
     import copy
-    px = int(math.ceil((band + margin) / grid.rx)) + 1
-    py = int(math.ceil((band + margin) / grid.ry)) + 1
-    mask = np.pad(grid.mask, ((py, py), (px, px)), constant_values=False)
-    z = np.pad(grid.z, ((py, py), (px, px)), constant_values=-grid.depth)
-    dist = chamfer_distance(mask, grid.rx, grid.ry)
-    z[dist > band] = 0.0
+    px = int(math.ceil(pad_mm / grid.rx)) + 1
+    py = int(math.ceil(pad_mm / grid.ry)) + 1
+    m0 = grid.mask if grid.mask is not None else np.ones(grid.z.shape, bool)
     g = copy.copy(grid)
-    g.z, g.mask = z, mask
-    g.ny, g.nx = z.shape
+    g.mask = np.pad(m0, ((py, py), (px, px)), constant_values=False)
+    g.z = np.pad(grid.z, ((py, py), (px, px)), constant_values=-grid.depth)
+    g.ny, g.nx = g.z.shape
     g.width = grid.width + 2 * px * grid.rx
     g.height = grid.height + 2 * py * grid.ry
-    g.ox = grid.ox + px * grid.rx          # Weltkoordinaten bleiben unverändert
+    g.ox = grid.ox + px * grid.rx
     g.oy = grid.oy + py * grid.ry
-    return g, dist <= band
+    return g
+
+
+# ---------------------------------------------------------------------------
+#  Außenkontur (Ausschneiden)
+# ---------------------------------------------------------------------------
+
+def signed_distance(mask, rx, ry):
+    """Vorzeichenbehafteter Abstand [mm] zum Umriss: außen positiv, innen negativ,
+    leicht geglättet (entfernt die Pixeltreppe)."""
+    if ndi is not None:
+        sd = (ndi.distance_transform_edt(~mask, sampling=(ry, rx))
+              - ndi.distance_transform_edt(mask, sampling=(ry, rx)))
+    else:
+        sd = chamfer_distance(mask, rx, ry) - chamfer_distance(~mask, rx, ry)
+    return gaussian_blur(sd, 1.0, 1.0)
+
+
+def marching_loops(f):
+    """Geschlossene Konturlinien f = 0 (Marching Squares). Liefert Liste von
+    (N,2)-Arrays mit (i, j) in Rasterkoordinaten. Rand von f muss > 0 sein."""
+    neg = f < 0
+    c = (neg[:-1, :-1].astype(np.int8) + neg[:-1, 1:] * 2 + neg[1:, 1:] * 4 + neg[1:, :-1] * 8)
+    cells = np.argwhere((c > 0) & (c < 15))
+    adj = {}
+
+    def link(a, b):
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+
+    for i, j in cells:
+        top = ("h", i, j) if neg[i, j] != neg[i, j + 1] else None
+        right = ("v", i, j + 1) if neg[i, j + 1] != neg[i + 1, j + 1] else None
+        bottom = ("h", i + 1, j) if neg[i + 1, j] != neg[i + 1, j + 1] else None
+        left = ("v", i, j) if neg[i, j] != neg[i + 1, j] else None
+        e = [x for x in (top, right, bottom, left) if x is not None]
+        if len(e) == 2:
+            link(e[0], e[1])
+        elif len(e) == 4:
+            center = (f[i, j] + f[i, j + 1] + f[i + 1, j] + f[i + 1, j + 1]) / 4 < 0
+            if center == neg[i, j]:
+                link(top, right)
+                link(bottom, left)
+            else:
+                link(top, left)
+                link(right, bottom)
+
+    def coord(n):
+        k, i, j = n
+        if k == "h":
+            a, b = f[i, j], f[i, j + 1]
+            return (i, j + a / (a - b))
+        a, b = f[i, j], f[i + 1, j]
+        return (i + a / (a - b), j)
+
+    loops, seen = [], set()
+    for start in adj:
+        if start in seen:
+            continue
+        loop, prev, cur = [], None, start
+        while True:
+            seen.add(cur)
+            loop.append(coord(cur))
+            nb = adj[cur]
+            nxt = nb[0] if nb[0] != prev or len(nb) < 2 else nb[1]
+            if len(nb) >= 2 and nb[0] == nb[1]:
+                nxt = nb[0]
+            prev, cur = cur, nxt
+            if cur == start or cur in seen:
+                break
+        if len(loop) >= 3:
+            loops.append(np.array(loop))
+    return loops
+
+
+def contour_paths(grid, s, m, progress):
+    """Außenkontur mit Schaftfräser, Werkzeugmittelpunkt um Radius + Aufmaß
+    außerhalb des Umrisses, in Zustellungen bis durch das Material, optional
+    mit Haltestegen."""
+    D = s["c_dia"]
+    off = D / 2 + s["c_offset"]
+    progress(0.0, "Kontur: Umriss bestimmen …")
+    g = padded_grid(grid, off + 2.0 + 3 * max(grid.rx, grid.ry))
+    sd = signed_distance(g.mask, g.rx, g.ry)
+    progress(0.3, "Kontur: Bahn berechnen …")
+    thick = s["depth"] + s["base"]                 # Materialdicke
+    zf = -(thick + s["c_through"])                 # Endtiefe
+    levels = []
+    k = 1
+    while True:
+        lv = -k * s["c_stepdown"]
+        if lv <= zf + 1e-9:
+            levels.append(zf)
+            break
+        levels.append(lv)
+        k += 1
+    tab_top = -thick + s["c_tab_h"]
+    loops = []
+    for L in marching_loops(sd - off):
+        x = L[:, 1] * g.rx - g.ox
+        y = (g.ny - 1 - L[:, 0]) * g.ry - g.oy
+        P = np.column_stack((x, y))
+        seg = np.diff(np.vstack((P, P[:1])), axis=0)
+        per = np.hypot(seg[:, 0], seg[:, 1]).sum()
+        if per < 2 * D:
+            continue
+        # Orientierung: Werkstück rechts der Fahrtrichtung = Gleichlauf (bei M3)
+        d = seg[0] / max(np.hypot(*seg[0]), 1e-9)
+        tp = P[0] + seg[0] / 2 + 0.5 * min(g.rx, g.ry) * np.array([d[1], -d[0]])
+        ti, tj = g.to_index(tp[0], tp[1])
+        sv, _ = _bilinear(sd, np.array([ti]), np.array([tj]), 1e9)
+        if sv[0] > off:
+            P = P[::-1]
+        area = 0.5 * np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1])
+        outer = area < 0                           # im Uhrzeigersinn = Außenkontur
+        if s["c_dir"] == "conv":
+            P = P[::-1]
+        loops.append((abs(area), outer, P))
+    loops.sort(key=lambda t: (t[1], t[0]))         # Innenkonturen zuerst
+    polys = []
+    for _, outer, P in loops:
+        Q = np.vstack((P, P[:1]))
+        # verdichten (max. 0,5 mm), damit Haltestege sauber sitzen
+        segl = np.hypot(*np.diff(Q, axis=0).T)
+        dens = [Q[:1]]
+        for a, b, l in zip(Q[:-1], Q[1:], segl):
+            n = max(1, int(math.ceil(l / 0.5)))
+            dens.append(a + (b - a) * (np.arange(1, n + 1) / n)[:, None])
+        Q = np.vstack(dens)
+        sl = np.concatenate(([0.0], np.cumsum(np.hypot(*np.diff(Q, axis=0).T))))
+        total = sl[-1]
+        intab = np.zeros(len(Q), bool)
+        ntab = s["c_tabs"] if outer and s["c_tab_h"] > 0 else 0
+        if ntab > 0:
+            half = (s["c_tab_w"] + D) / 2
+            for t in range(ntab):
+                c = total * (t + 0.5) / ntab
+                dd = np.abs(sl - c)
+                dd = np.minimum(dd, total - dd)
+                intab |= dd <= half
+        parts = []
+        for lv in levels:
+            z = np.full(len(Q), lv)
+            if ntab > 0 and lv < tab_top:
+                z[intab] = tab_top
+            pts = simplify3d(np.column_stack((Q, z)), max(m["tol"], 0.002))
+            parts.append(pts)
+        pts = np.vstack(parts)
+        polys.append(Poly(pts, None, None, -1e9, m["clearance"]))
+    progress(1.0, "Kontur fertig")
+    return polys
 
 
 def groove_width(s):
@@ -775,7 +961,8 @@ def write_gcode(path, ops, s, m, grid, src_name):
                 w("G0 Z%s" % fmt(appr + zoff))
             w("G1 Z%s F%s" % (fmt(z0 + zoff), fmt(op["plunge"])))
             lx, ly, lz = fmt(x0), fmt(y0), fmt(z0 + zoff)
-            first = True
+            cur_f = op["plunge"]
+            lzv = z0
             for x, y, z in pts[1:]:
                 sx, sy, sz = fmt(x), fmt(y), fmt(z + zoff)
                 parts = []
@@ -787,11 +974,13 @@ def write_gcode(path, ops, s, m, grid, src_name):
                     parts.append("Z" + sz)
                 if not parts:
                     continue
-                if first:
-                    parts.append("F%s" % fmt(op["feed"]))
-                    first = False
+                want = op["plunge"] if (sx == lx and sy == ly and z < lzv) else op["feed"]
+                if want != cur_f:
+                    parts.append("F%s" % fmt(want))
+                    cur_f = want
                 w("G1 " + " ".join(parts))
                 lx, ly, lz = sx, sy, sz
+                lzv = z
             w("G0 Z%s" % fmt(safe + zoff))
     w("")
     w("M5")
@@ -935,6 +1124,25 @@ PAGES = [
         ("f_feed", "Vorschub [mm/min]", "num", 1500, 1, 50000, 50, 0),
         ("f_plunge", "Eintauchvorschub [mm/min]", "num", 400, 1, 50000, 50, 0),
     ]),
+    ("Kontur", [
+        ("c_enable", "Außenkontur ausschneiden", "bool", False),
+        ("_h", "Werkzeug"),
+        ("c_dia", "Durchmesser Schaftfräser [mm]", "num", 3.0, 0.5, 30, 0.5, 2),
+        ("c_toolno", "Werkzeugnummer T", "int", 3, 1, 999, 1, 0),
+        ("_h", "Strategie"),
+        ("c_dir", "Fräsrichtung", "combo", "climb", [("climb", "Gleichlauf"), ("conv", "Gegenlauf")]),
+        ("c_stepdown", "Zustellung Z [mm]", "num", 1.0, 0.05, 20, 0.1, 2),
+        ("c_through", "Durchstich unter Materialdicke [mm]", "num", 0.3, 0, 5, 0.1, 2),
+        ("c_offset", "Aufmaß zur Kontur [mm]", "num", 0.0, -5, 10, 0.1, 2),
+        ("_h", "Haltestege"),
+        ("c_tabs", "Anzahl (0 = keine)", "int", 4, 0, 20, 1, 0),
+        ("c_tab_w", "Breite [mm]", "num", 4.0, 0.5, 50, 0.5, 2),
+        ("c_tab_h", "Höhe ab Unterseite [mm]", "num", 1.0, 0.1, 50, 0.1, 2),
+        ("_h", "Technologie"),
+        ("c_rpm", "Drehzahl [1/min]", "int", 18000, 0, 100000, 500, 0),
+        ("c_feed", "Vorschub [mm/min]", "num", 800, 1, 50000, 50, 0),
+        ("c_plunge", "Eintauchvorschub [mm/min]", "num", 200, 1, 50000, 50, 0),
+    ]),
     ("Maschine", [
         ("_h", "Bewegungen"),
         ("safe_z", "Sicherheitshöhe über Oberfläche [mm]", "num", 5.0, 0.5, 200, 0.5, 2),
@@ -1013,6 +1221,7 @@ class ReliefApp(Gtk.Window):
         for lbl, kind in (("STL-Datei …", "stl"),
                           ("G-Code Schruppen …", "rough"),
                           ("G-Code Schlichten …", "finish"),
+                          ("G-Code Kontur …", "contour"),
                           ("G-Code komplett (mit Werkzeugwechsel) …", "both")):
             mi = Gtk.MenuItem(label=lbl)
             mi.connect("activate", self.on_export, kind)
@@ -1054,8 +1263,9 @@ class ReliefApp(Gtk.Window):
         bar.pack_start(self.zscale_box, False, False, 0)
         self.chk_rough = Gtk.CheckButton(label="Schruppbahnen")
         self.chk_finish = Gtk.CheckButton(label="Schlichtbahnen")
+        self.chk_contour = Gtk.CheckButton(label="Kontur")
         self.chk_rapid = Gtk.CheckButton(label="Eilgänge")
-        for c in (self.chk_rough, self.chk_finish, self.chk_rapid):
+        for c in (self.chk_rough, self.chk_finish, self.chk_contour, self.chk_rapid):
             c.set_active(c is not self.chk_rapid)
             c.connect("toggled", lambda *_: self.area.queue_draw())
             bar.pack_start(c, False, False, 0)
@@ -1220,6 +1430,8 @@ class ReliefApp(Gtk.Window):
                 self.widgets[k][0].set_sensitive(s["r_enable"])
             if k.startswith("f_") and k != "f_enable":
                 self.widgets[k][0].set_sensitive(s["f_enable"])
+            if k.startswith("c_") and k != "c_enable":
+                self.widgets[k][0].set_sensitive(s["c_enable"])
         if "f_angle" in self.widgets:
             self.widgets["f_angle"][0].set_sensitive(s["f_enable"] and s["f_tool"] == "vbit")
         if "bg_thresh" in self.widgets:
@@ -1382,12 +1594,8 @@ class ReliefApp(Gtk.Window):
         def W(x, y):        # Welt -> Bildschirm
             return ox + (x + g.ox) * s, oy + (g.height - (y + g.oy)) * s
 
-        for key, chk, col in (("rough", self.chk_rough, (1.0, 0.5, 0.1)),
-                              ("finish", self.chk_finish, (0.2, 0.6, 1.0))):
-            if key not in self.paths or not chk.get_active():
-                continue
-            polys = self.paths[key][1]["polys"]
-            cr.set_line_width(0.8)
+        for key, polys, col in self.visible_ops():
+            cr.set_line_width(1.5 if key == "contour" else 0.8)
             cr.set_source_rgba(col[0], col[1], col[2], 0.85)
             for p in polys:
                 pts = p.pts
@@ -1397,14 +1605,15 @@ class ReliefApp(Gtk.Window):
                     x, y = W(px, py)
                     cr.line_to(x, y)
                 cr.stroke()
-            if self.chk_rapid.get_active():
-                cr.set_source_rgba(1, 0.2, 0.2, 0.7)
-                cr.set_dash([4, 3])
-                for p0, p1 in zip(polys[:-1], polys[1:]):
-                    cr.move_to(*W(*p0.pts[-1, :2]))
-                    cr.line_to(*W(*p1.pts[0, :2]))
-                cr.stroke()
-                cr.set_dash([])
+        if self.chk_rapid.get_active():
+            cr.set_line_width(0.8)
+            cr.set_source_rgba(1, 0.2, 0.2, 0.7)
+            cr.set_dash([4, 3])
+            for a, b in self.rapid_moves():
+                cr.move_to(*W(a[0], a[1]))
+                cr.line_to(*W(b[0], b[1]))
+            cr.stroke()
+            cr.set_dash([])
         # Nullpunkt
         x0, y0 = W(0, 0)
         L = 30
@@ -1482,12 +1691,8 @@ class ReliefApp(Gtk.Window):
     def draw_paths_3d(self, cr, proj):
         """Schrupp-/Schlichtbahnen in der 3D-Ansicht (ohne Verdeckung)."""
         step = 3 if self.drag else 1                 # beim Drehen ausgedünnt
-        for key, chk, col in (("rough", self.chk_rough, (1.0, 0.5, 0.1)),
-                              ("finish", self.chk_finish, (0.2, 0.6, 1.0))):
-            if key not in self.paths or not chk.get_active():
-                continue
-            polys = self.paths[key][1]["polys"]
-            cr.set_line_width(0.8)
+        for key, polys, col in self.visible_ops():
+            cr.set_line_width(1.5 if key == "contour" else 0.8)
             cr.set_source_rgba(col[0], col[1], col[2], 0.8)
             for p in polys:
                 pts = p.pts[::step] if len(p.pts) > 2 * step else p.pts
@@ -1496,21 +1701,48 @@ class ReliefApp(Gtk.Window):
                 for x, y in zip(sx[1:], sy[1:]):
                     cr.line_to(x, y)
                 cr.stroke()
-            if self.chk_rapid.get_active():
-                safe = self.settings["safe_z"]
-                cr.set_source_rgba(1, 0.2, 0.2, 0.7)
-                cr.set_dash([4, 3])
-                for p0, p1 in zip(polys[:-1], polys[1:]):
-                    a, b = p0.pts[-1], p1.pts[0]
-                    xs = np.array([a[0], a[0], b[0], b[0]])
-                    ys = np.array([a[1], a[1], b[1], b[1]])
-                    zs = np.array([a[2], safe, safe, min(p1.approach, safe)])
-                    sx, sy = proj(xs, ys, zs)
-                    cr.move_to(sx[0], sy[0])
-                    for x, y in zip(sx[1:], sy[1:]):
-                        cr.line_to(x, y)
-                cr.stroke()
-                cr.set_dash([])
+        if self.chk_rapid.get_active():
+            safe = self.settings["safe_z"]
+            cr.set_line_width(0.8)
+            cr.set_source_rgba(1, 0.2, 0.2, 0.7)
+            cr.set_dash([4, 3])
+            for a, b in self.rapid_moves():
+                xs = np.array([a[0], a[0], b[0], b[0]])
+                ys = np.array([a[1], a[1], b[1], b[1]])
+                zs = np.array([a[2], safe, safe, b[2]])
+                sx, sy = proj(xs, ys, zs)
+                cr.move_to(sx[0], sy[0])
+                for x, y in zip(sx[1:], sy[1:]):
+                    cr.line_to(x, y)
+            cr.stroke()
+            cr.set_dash([])
+
+    OPS = (("rough", (1.0, 0.5, 0.1)), ("finish", (0.2, 0.6, 1.0)),
+           ("contour", (0.2, 0.9, 0.3)))
+
+    def computed_ops(self):
+        return [(k, self.paths[k][1]["polys"], col) for k, col in self.OPS if k in self.paths]
+
+    def visible_ops(self):
+        chk = {"rough": self.chk_rough, "finish": self.chk_finish, "contour": self.chk_contour}
+        return [t for t in self.computed_ops() if chk[t[0]].get_active()]
+
+    def rapid_moves(self):
+        """Eilgänge aller berechneten Bearbeitungen in Bearbeitungsreihenfolge
+        (unabhängig davon, welche Bahnen eingeblendet sind): Liste von
+        (Ende vorheriger Zug, Anfahrpunkt nächster Zug)."""
+        safe = self.settings["safe_z"]
+        moves = []
+        last = np.array([0.0, 0.0, safe])
+        for _, polys, _ in self.computed_ops():
+            for p in polys:
+                start = p.pts[0].copy()
+                start[2] = min(p.approach, safe)
+                moves.append((last, start))
+                last = p.pts[-1]
+        if self.settings["home_end"]:
+            moves.append((last, np.array([0.0, 0.0, safe])))
+        return moves
 
     def on_press(self, _w, ev):
         if not self.is3d() or self.grid is None:
@@ -1572,7 +1804,7 @@ class ReliefApp(Gtk.Window):
     def op_key(self, kind):
         keys = sorted(k for k in self.settings if k.startswith(kind[0] + "_"))
         return (self.grid_version,) + tuple(self.settings[k] for k in keys) + \
-            tuple(self.settings[k] for k in ("clearance", "tol"))
+            tuple(self.settings[k] for k in ("clearance", "tol", "base", "depth"))
 
     def needed_ops(self, kinds):
         s = self.settings
@@ -1616,6 +1848,12 @@ class ReliefApp(Gtk.Window):
                         op = dict(name="Schruppen", tool_no=s["r_toolno"],
                                   tool=tool_desc(s["r_tool"], s["r_dia"]),
                                   rpm=s["r_rpm"], feed=s["r_feed"], plunge=s["r_plunge"],
+                                  polys=polys)
+                    elif k == "contour":
+                        polys = contour_paths(grid, s, m, sub)
+                        op = dict(name="Kontur", tool_no=s["c_toolno"],
+                                  tool=tool_desc("flat", s["c_dia"]),
+                                  rpm=s["c_rpm"], feed=s["c_feed"], plunge=s["c_plunge"],
                                   polys=polys)
                     else:
                         polys = finishing_paths(grid, s, m, sub)
@@ -1661,7 +1899,7 @@ class ReliefApp(Gtk.Window):
 
     def show_path_stats(self):
         parts = []
-        for k in ("rough", "finish"):
+        for k in ("rough", "finish", "contour"):
             if k in self.paths:
                 op = self.paths[k][1]
                 npts = sum(len(p.pts) for p in op["polys"])
@@ -1674,10 +1912,10 @@ class ReliefApp(Gtk.Window):
         if self.grid is None or self.busy:
             return
         s = self.settings
-        if not s["r_enable"] and not s["f_enable"]:
-            self.set_status("Weder Schruppen noch Schlichten aktiv.")
+        if not s["r_enable"] and not s["f_enable"] and not s["c_enable"]:
+            self.set_status("Keine Bearbeitung aktiv (Schruppen, Schlichten, Kontur).")
             return
-        self.run_job(["rough", "finish"], self.show_path_stats)
+        self.run_job(["rough", "finish", "contour"], self.show_path_stats)
 
     def on_cancel(self, _b):
         self.cancel = True
@@ -1714,14 +1952,17 @@ class ReliefApp(Gtk.Window):
                 except Exception as e:
                     self.error("STL konnte nicht gespeichert werden:\n%s" % e)
             return
-        kinds = {"rough": ["rough"], "finish": ["finish"], "both": ["rough", "finish"]}[kind]
+        kinds = {"rough": ["rough"], "finish": ["finish"], "contour": ["contour"],
+                 "both": ["rough", "finish", "contour"]}[kind]
         kinds = [k for k in kinds if s[k[0] + "_enable"]]
         if not kinds:
             self.error("Die gewählte Bearbeitung ist deaktiviert.")
             return
-        if kind == "both" and len(kinds) == 2 and s["r_toolno"] == s["f_toolno"]:
-            self.set_status("Hinweis: Schrupp- und Schlichtwerkzeug haben dieselbe Nummer.")
-        suffix = {"rough": "_schruppen", "finish": "_schlichten", "both": "_komplett"}[kind]
+        nums = [s[k[0] + "_toolno"] for k in kinds]
+        if len(set(nums)) < len(nums):
+            self.set_status("Hinweis: Mehrere Bearbeitungen verwenden dieselbe Werkzeugnummer.")
+        suffix = {"rough": "_schruppen", "finish": "_schlichten", "contour": "_kontur",
+                  "both": "_komplett"}[kind]
         path = self.ask_save("G-Code speichern", base + suffix + ".ngc", "*.ngc")
         if not path:
             return
