@@ -19,7 +19,10 @@ python3 relief_cnc.py [bild.png]
 
 ## Bedienung
 
-1. **Bild öffnen** (PNG, JPG, BMP, TIFF, 16-Bit-Graustufen-PNG …). Hell = hoch, dunkel = tief
+1. **Bild öffnen** (PNG, JPG, BMP, TIFF, 16-Bit-Graustufen-PNG, **SVG** …). SVG-Dateien werden
+   mit Transparenz in ein Rasterbild umgerechnet (über librsvg, Paket `librsvg2-common`, auf
+   Desktop-Systemen meist vorhanden). Für SVG mit transparentem Hintergrund passt die Grundform
+   „Aus Transparenz“. Hell = hoch, dunkel = tief
    (umkehrbar), transparente Bereiche = tief.
 2. Reiter **Relief**: Breite/Höhe in mm (mit gesperrtem Seitenverhältnis), Skalierung in %,
    Rasterauflösung, Relieftiefe, Gamma, Spiegeln, Nullpunkt XY (unten links / Mitte)
@@ -49,7 +52,9 @@ python3 relief_cnc.py [bild.png]
      vom Maßstab ab. Kleinere weiße Flächen (z. B. Schrift) bleiben erhalten. Bei „Weißer Hintergrund weg“ und „Aus Transparenz“ wird
      das Raster auf das Werkstück zugeschnitten. Nullpunkt und Maße beziehen sich dann auf das
      Werkstück, die Statuszeile zeigt dessen Größe. Breite/Höhe gelten weiterhin für das ganze Bild.
-   * *Aus Transparenz*: transparente Bildbereiche liegen außerhalb (PNG mit Alphakanal).
+   * *Aus Transparenz*: transparente Bildbereiche liegen außerhalb (PNG/SVG mit Alphakanal).
+     Eingeschlossene transparente Flächen werden nach derselben Loch-Regel behandelt wie bei
+     „Weißer Hintergrund weg“. Kleine Fehlstellen werden gefüllt.
    * *Aus DXF-Datei*: Die Form kommt aus einer DXF-Zeichnung (z. B. Schlüsselanhänger).
      Innenkonturen wie das Loch für den Ring werden zu echten Löchern (Gerade-Ungerade-Regel).
      Unterstützt: LINE, ARC, CIRCLE, LWPOLYLINE/POLYLINE (auch mit Bögen), ELLIPSE, SPLINE.

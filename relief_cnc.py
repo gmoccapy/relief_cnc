@@ -49,11 +49,47 @@ class Cancelled(Exception):
 #  Bild -> Höhenkarte
 # ---------------------------------------------------------------------------
 
+SVG_PIXELS = 3000        # längste Seite beim Umrechnen von SVG in ein Rasterbild
+
+
+def open_picture(path):
+    """Öffnet ein Rasterbild mit PIL oder eine SVG-Datei (über librsvg/GdkPixbuf,
+    mit Transparenz)."""
+    if path.lower().endswith((".svg", ".svgz")):
+        info = GdkPixbuf.Pixbuf.get_file_info(path)
+        if info is None or info[0] is None:
+            raise ValueError("SVG-Unterstützung (librsvg) fehlt – bitte Paket librsvg2-common installieren.")
+        w0, h0 = max(1, info[1]), max(1, info[2])
+        f = SVG_PIXELS / max(w0, h0)
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, max(1, int(w0 * f)), max(1, int(h0 * f)), True)
+        if not pb.get_has_alpha():
+            pb = pb.add_alpha(False, 0, 0, 0)
+        w, h, rs = pb.get_width(), pb.get_height(), pb.get_rowstride()
+        img = Image.frombuffer("RGBA", (w, h), pb.get_pixels(), "raw", "RGBA", rs, 1).copy()
+        return img
+    img = Image.open(path)
+    img.load()
+    return img
+
+
+def load_color(path):
+    """Originalbild in Farbe (RGB, uint8) für die Ansicht „Originalbild“;
+    transparente Bereiche werden dunkelgrau dargestellt."""
+    img = open_picture(path)
+    if img.mode in ("I", "I;16", "I;16B", "I;16L", "F"):
+        a = np.array(img, dtype=np.float64)
+        lo, hi = float(a.min()), float(a.max())
+        a = ((a - lo) / (hi - lo) * 255 if hi > lo else a * 0).astype(np.uint8)
+        return Image.fromarray(a, "L").convert("RGB")
+    img = img.convert("RGBA")
+    bg = Image.new("RGBA", img.size, (46, 46, 51, 255))
+    return Image.alpha_composite(bg, img).convert("RGB")
+
+
 def load_image(path):
     """Lädt ein Bild. Liefert (grau, alpha): PIL-Bilder im Modus 'F' mit Werten
     0..1; alpha ist None, wenn das Bild keine Transparenz enthält."""
-    img = Image.open(path)
-    img.load()
+    img = open_picture(path)
     if img.mode in ("I", "I;16", "I;16B", "I;16L", "F"):
         a = np.array(img, dtype=np.float64)
         lo, hi = float(a.min()), float(a.max())
@@ -165,6 +201,18 @@ def compute_mask(a, alpha, s, rx, ry):
         if alpha is None:
             return None
         m = alpha >= 0.5
+        if ndi is not None:
+            # eingeschlossene transparente Flächen: ab Mindestgröße Loch, sonst füllen
+            lab, nlab = ndi.label(~m)
+            if nlab:
+                edge = np.unique(np.concatenate((lab[0], lab[-1], lab[:, 0], lab[:, -1])))
+                area = ndi.sum(np.ones_like(lab), lab, np.arange(1, nlab + 1))
+                part = float(m.sum()) + float(area[~np.isin(np.arange(1, nlab + 1), edge)].sum())
+                keep_hole = np.isin(np.arange(1, nlab + 1), edge)
+                if s["bg_holes"]:
+                    keep_hole |= area >= part * s["bg_hole_pct"] / 100.0
+                fill = np.nonzero(~keep_hole)[0] + 1
+                m |= np.isin(lab, fill)
     else:   # "white": heller Hintergrund, der mit dem Bildrand verbunden ist
         white = a >= s["bg_thresh"]
         bg = white
@@ -483,7 +531,7 @@ def grid_sd(grid):
     return grid._sd
 
 
-def build_heightmap(gray, s, alpha=None):
+def build_heightmap(gray, s, alpha=None, color=None):
     W, H, res = s["width"], s["height"], s["res"]
     dxf_mask = None
     outline = None            # exakte Umrisslinien (lokal, mm ab unterer linker Ecke)
@@ -494,6 +542,9 @@ def build_heightmap(gray, s, alpha=None):
         g = g.transpose(Image.FLIP_LEFT_RIGHT)
         if alpha is not None:
             alpha = alpha.transpose(Image.FLIP_LEFT_RIGHT)
+        if color is not None:
+            color = color.transpose(Image.FLIP_LEFT_RIGHT)
+    rgb = None
     if s["shape"] == "dxf" and not s["dxf_file"]:
         raise ValueError("Für die Grundform „Aus DXF-Datei“ bitte eine DXF-Datei wählen.")
     if s["shape"] in ("circle", "dxf"):
@@ -531,6 +582,12 @@ def build_heightmap(gray, s, alpha=None):
                 dst[di0:di1, dj0:dj1] = src[di0 - i0:di1 - i0, dj0 - j0:dj1 - j0]
 
         place(a, ai)
+        if color is not None:
+            ci = np.asarray(color.resize((nxi, nyi), Image.BICUBIC), dtype=np.uint8)
+            cb = np.concatenate((ci[0], ci[-1], ci[:, 0], ci[:, -1]))
+            rgb = np.empty(n + (3,), np.uint8)
+            rgb[:] = np.median(cb, axis=0).astype(np.uint8)
+            place(rgb, ci)
         if alpha is not None:
             al = np.zeros(n)
             place(al, np.asarray(alpha.resize((nxi, nyi), Image.BILINEAR), dtype=np.float64))
@@ -546,6 +603,8 @@ def build_heightmap(gray, s, alpha=None):
     else:
         g = g.resize((nx, ny), Image.BICUBIC)
         a = np.asarray(g, dtype=np.float64).clip(0.0, 1.0)
+        if color is not None:
+            rgb = np.asarray(color.resize((nx, ny), Image.BICUBIC), dtype=np.uint8)
         if alpha is not None:
             alpha = np.asarray(alpha.resize((nx, ny), Image.BILINEAR), dtype=np.float64)
     src = a.copy()
@@ -562,6 +621,8 @@ def build_heightmap(gray, s, alpha=None):
         j0, j1 = max(0, cols[0] - 1), min(nx - 1, cols[-1] + 1)
         sl = (slice(i0, i1 + 1), slice(j0, j1 + 1))
         a, src, mask = a[sl], src[sl], mask[sl]
+        if rgb is not None:
+            rgb = rgb[sl]
         ny, nx = a.shape
         W, H = (nx - 1) * rx0, (ny - 1) * ry0
     if mask is not None:
@@ -594,6 +655,7 @@ def build_heightmap(gray, s, alpha=None):
     grid = Grid(z, W, H, s["depth"], s["origin"])
     grid.mask = mask
     grid.src = src            # Bild in Rasterauflösung (für die Ansicht „Originalbild“)
+    grid.src_rgb = rgb        # dasselbe in Originalfarben (oder None)
     if s["shape"] == "ellipse":
         t = np.linspace(0, 2 * math.pi, 1441)[:-1]
         outline = [np.column_stack((W / 2 + W / 2 * np.cos(t), H / 2 + H / 2 * np.sin(t)))]
@@ -1841,7 +1903,7 @@ PAGES = [
         ("img_dx", "Bild versetzen X [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
         ("img_dy", "Bild versetzen Y [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
         ("bg_thresh", "Schwelle weißer Hintergrund", "num", 0.92, 0.5, 1.0, 0.01, 2),
-        ("bg_holes", "Innere weiße Flächen als Loch", "bool", True),
+        ("bg_holes", "Innere weiße/transparente Flächen als Loch", "bool", True),
         ("bg_hole_pct", "Loch-Mindestgröße [% der Fläche]", "num", 0.2, 0.001, 50, 0.05, 3),
         ("shrink", "Umriss verkleinern [mm]", "num", 0.3, 0, 20, 0.1, 2),
         ("_h", "Nullpunkt"),
@@ -1952,6 +2014,7 @@ class ReliefApp(Gtk.Window):
 
         self.gray = None
         self.alpha = None
+        self.color = None
         self.src_path = None
         self.project_path = None
         self.grid = None
@@ -2283,8 +2346,8 @@ class ReliefApp(Gtk.Window):
                 self.widgets[k][0].set_sensitive(s["f_enable"] and s["f_dir"] == "waterline")
         if "bg_thresh" in self.widgets:
             self.widgets["bg_thresh"][0].set_sensitive(s["shape"] == "white")
-            self.widgets["bg_holes"][0].set_sensitive(s["shape"] == "white")
-            self.widgets["bg_hole_pct"][0].set_sensitive(s["shape"] == "white" and s["bg_holes"])
+            self.widgets["bg_holes"][0].set_sensitive(s["shape"] in ("white", "alpha"))
+            self.widgets["bg_hole_pct"][0].set_sensitive(s["shape"] in ("white", "alpha") and s["bg_holes"])
             self.widgets["shrink"][0].set_sensitive(s["shape"] in ("white", "alpha"))
             self.widgets["circle_d"][0].set_sensitive(s["shape"] == "circle")
             for k in ("img_dx", "img_dy"):
@@ -2303,7 +2366,7 @@ class ReliefApp(Gtk.Window):
                         "_Öffnen", Gtk.ResponseType.ACCEPT)
         flt = Gtk.FileFilter()
         flt.set_name("Bilder")
-        for ext in ("png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp",
+        for ext in ("png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp", "svg", "svgz",
                     "pgm", "ppm", "pnm"):
             flt.add_pattern("*." + ext)
             flt.add_pattern("*." + ext.upper())
@@ -2324,6 +2387,7 @@ class ReliefApp(Gtk.Window):
     def open_image(self, path, keep_size=False, new_project=False):
         try:
             self.gray, self.alpha = load_image(path)
+            self.color = load_color(path)
         except Exception as e:
             self.error("Bild konnte nicht geladen werden:\n%s" % e)
             return
@@ -2362,7 +2426,7 @@ class ReliefApp(Gtk.Window):
             self.set_status("Raster zu groß (%.0f Mio. Punkte) – bitte Auflösung vergröbern." % (n / 1e6))
             return False
         try:
-            self.grid = build_heightmap(self.gray, s, self.alpha)
+            self.grid = build_heightmap(self.gray, s, self.alpha, self.color)
         except Exception as e:
             self.set_status("Fehler: %s" % e)
             return False
@@ -2409,10 +2473,13 @@ class ReliefApp(Gtk.Window):
             return self.pix_cache[mode]
         if mode == "orig":
             g = self.grid
-            a = (g.src * 255).clip(0, 255).astype(np.uint8)
-            rgb = np.dstack((a, a, a))
-            if g.mask is not None:
-                rgb[~g.mask] = (46, 46, 51)
+            if getattr(g, "src_rgb", None) is not None:
+                rgb = g.src_rgb.copy()           # Originalfarben, unverändert
+            else:
+                a = (g.src * 255).clip(0, 255).astype(np.uint8)
+                rgb = np.dstack((a, a, a))
+            stp = max(1, int(math.ceil(max(g.nx, g.ny) / 1600.0)))
+            rgb = rgb[::stp, ::stp]
         else:
             g = self.grid
             if mode == "height":
@@ -2911,7 +2978,7 @@ class ReliefApp(Gtk.Window):
             if k in st:
                 self.set_widget(k, st[k])
         self.settings.update(st)
-        self.gray = self.alpha = self.grid = None
+        self.gray = self.alpha = self.grid = self.color = None
         self.src_path = self.project_path = None
         self.grid_version += 1
         self.paths.clear()
