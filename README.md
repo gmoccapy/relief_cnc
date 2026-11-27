@@ -96,8 +96,11 @@ python3 relief_cnc.py [bild.png]
    (Löcher) werden vor der Außenkontur gefräst.
 4. **Werkzeugwege berechnen**: Die Bahnen werden in der Vorschau angezeigt, zusammen mit der
    geschätzten Laufzeit.
-5. **Exportieren**: STL, G-Code Schruppen, Schlichten, Kontur oder alles in einer Datei
-   (mit `T… M6`-Werkzeugwechsel, Reihenfolge Schruppen → Schlichten → Kontur).
+5. **Exportieren**: STL, G-Code Schruppen, Schlichten, Kontur oder alles in einer Datei.
+   Beim STL-Export erscheint vorher ein Dialog mit Ausdünnung (jeder n-te Rasterpunkt) und
+   ASCII-Option. Er zeigt live die effektive Auflösung, die Anzahl der Dreiecke und die
+   Dateigröße. „G-Code komplett“ enthält alle aktiven Bearbeitungen mit `T… M6`-Werkzeugwechsel
+   (Reihenfolge Schruppen → Schlichten → Kontur).
 
 In der Vorschau lassen sich Schrupp-, Schlicht- und Konturbahnen sowie die Eilgänge einzeln
 ein- und ausblenden. Die Eilgänge zeigen den Weg aller berechneten Bearbeitungen.
@@ -126,5 +129,5 @@ starten: `python3 relief_cnc.py mein_projekt.rcnc`.
   Kreis, Ellipse und DXF exakt der Sollkontur, bei Weiß-/Transparenz-Erkennung einem
   geglätteten Umriss (keine Pixeltreppe).
   Wahlweise binär (klein) oder als Text/ASCII (größer, aber von praktisch jedem Programm lesbar).
-  Mit „STL-Ausdünnung“ 2 wird die Datei etwa viermal kleiner.
+  Mit Ausdünnung 2 wird die Datei etwa viermal kleiner (Einstellung im STL-Export-Dialog).
 * Die Einstellungen werden in `~/.config/relief-cnc/settings.json` gespeichert.

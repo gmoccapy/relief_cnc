@@ -1748,7 +1748,12 @@ def write_gcode(path, ops, s, m, grid, src_name):
     return total
 
 
-def write_stl(path, grid, base, step=1, ascii=False):
+def stl_triangle_count(grid, step=1):
+    """Anzahl der Dreiecke, die write_stl mit dieser Ausdünnung erzeugt."""
+    return write_stl(None, grid, 0.0, step, count_only=True)
+
+
+def write_stl(path, grid, base, step=1, ascii=False, count_only=False):
     """Geschlossener (wasserdichter) Körper: Relief + Seiten + Boden.
     Bei einer Grundform (Maske) folgen Sockel und Seitenwände deren Umriss."""
     step = max(1, int(step))
@@ -1778,6 +1783,8 @@ def write_stl(path, grid, base, step=1, ascii=False):
     key = np.minimum(E[:, 0], E[:, 1]) * (ny * nx) + np.maximum(E[:, 0], E[:, 1])
     _, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
     B = E[cnt[inv] == 1]
+    if count_only:
+        return 2 * len(F) + 2 * len(B)        # Ober- + Unterseite + Seitenwand
     sd = grid_sd(grid)
     outline = getattr(grid, "outline", None)
     if outline is not None and len(B):
@@ -1910,9 +1917,6 @@ PAGES = [
         ("origin", "Nullpunkt XY", "combo", "ll", [("ll", "Unten links"), ("center", "Mitte")]),
         ("zzero", "Nullpunkt Z", "combo", "top", [("top", "Werkstückoberfläche"),
                                                   ("bottom", "Werkstückunterseite")]),
-        ("_h", "STL"),
-        ("stl_step", "STL-Ausdünnung (jeder n-te Punkt)", "int", 1, 1, 50, 1, 0),
-        ("stl_ascii", "STL als Text (ASCII) speichern", "bool", False),
     ]),
     ("Schruppen", [
         ("r_enable", "Schruppen aktiv", "bool", True),
@@ -1992,8 +1996,12 @@ MACHINE_KEYS = ("safe_z", "clearance", "tol", "rapid", "g64", "g43",
                 "coolant", "dwell", "home_end")
 
 
+# Einstellungen ohne Feld in den Reitern (werden in Dialogen bearbeitet)
+HIDDEN_DEFAULTS = {"stl_step": 1, "stl_ascii": False}
+
+
 def defaults():
-    d = {}
+    d = dict(HIDDEN_DEFAULTS)
     for _, items in PAGES:
         for it in items:
             if it[0] != "_h" and it[2] != "action":
@@ -2868,6 +2876,63 @@ class ReliefApp(Gtk.Window):
         self.cancel = True
 
     # ---------- Export ----------
+    def stl_dialog(self):
+        """Exportoptionen für STL mit Live-Anzeige von Auflösung, Dreiecken und
+        Dateigröße. Liefert True bei „Weiter“."""
+        s = self.settings
+        g = self.grid
+        dlg = Gtk.Dialog(title="STL exportieren", transient_for=self, modal=True)
+        dlg.add_buttons("_Abbrechen", Gtk.ResponseType.CANCEL, "_Speichern …", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=8, margin=14)
+        dlg.get_content_area().add(grid)
+        spin = Gtk.SpinButton.new_with_range(1, 50, 1)
+        spin.set_value(s["stl_step"])
+        sw = Gtk.Switch()
+        sw.set_active(s["stl_ascii"])
+        sw.set_halign(Gtk.Align.START)
+        info = {k: Gtk.Label(xalign=0) for k in ("size", "res", "tris", "file")}
+        rows = [("Ausdünnung (jeder n-te Rasterpunkt)", spin),
+                ("Als Text (ASCII) speichern", sw),
+                ("Werkstück", info["size"]),
+                ("Effektive Auflösung", info["res"]),
+                ("Dreiecke", info["tris"]),
+                ("Dateigröße (ca.)", info["file"])]
+        for r, (lbl, w) in enumerate(rows):
+            grid.attach(Gtk.Label(label=lbl, xalign=0), 0, r, 1, 1)
+            grid.attach(w, 1, r, 1, 1)
+        hint = Gtk.Label(xalign=0)
+        hint.set_line_wrap(True)
+        hint.set_max_width_chars(48)
+        hint.set_markup("<small>Ausdünnung 2 halbiert die Auflösung und ergibt etwa ein Viertel "
+                        "der Dreiecke. Die Außenkontur bleibt dabei glatt. ASCII-Dateien sind "
+                        "etwa 4,6-mal größer, werden aber von fast jedem Programm gelesen.</small>")
+        grid.attach(hint, 0, len(rows), 2, 1)
+        cache = {}
+
+        def update(*_):
+            step = int(spin.get_value())
+            if step not in cache:
+                cache[step] = stl_triangle_count(g, step)
+            n = cache[step]
+            size = (84 + 50 * n) if not sw.get_active() else 230 * n
+            info["size"].set_text("%.1f × %.1f × %.1f mm" % (g.width, g.height,
+                                                          s["depth"] + s["base"]))
+            info["res"].set_text("%s mm" % fmt(round(max(g.rx, g.ry) * step, 3)))
+            info["tris"].set_text("{:,}".format(n).replace(",", "."))
+            info["file"].set_text("%.1f MB" % (size / 1e6))
+
+        spin.connect("value-changed", update)
+        sw.connect("notify::active", update)
+        update()
+        dlg.show_all()
+        ok = dlg.run() == Gtk.ResponseType.OK
+        if ok:
+            s["stl_step"] = int(spin.get_value())
+            s["stl_ascii"] = sw.get_active()
+        dlg.destroy()
+        return ok
+
     def ask_save(self, title, name, pattern):
         dlg = Gtk.FileChooserDialog(title=title, parent=self,
                                     action=Gtk.FileChooserAction.SAVE)
@@ -2891,11 +2956,14 @@ class ReliefApp(Gtk.Window):
         base = os.path.splitext(os.path.basename(self.src_path or "relief"))[0]
         s = self.settings
         if kind == "stl":
+            if not self.stl_dialog():
+                return
             path = self.ask_save("STL speichern", base + "_relief.stl", "*.stl")
             if path:
                 try:
                     n = write_stl(path, self.grid, s["base"], s["stl_step"], s["stl_ascii"])
-                    self.set_status("STL gespeichert: %s (%d Dreiecke)" % (path, n))
+                    self.set_status("STL gespeichert: %s (%d Dreiecke, %.1f MB)"
+                                    % (path, n, os.path.getsize(path) / 1e6))
                 except Exception as e:
                     self.error("STL konnte nicht gespeichert werden:\n%s" % e)
             return
