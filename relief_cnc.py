@@ -1121,6 +1121,150 @@ def directions(code):
     return {"x": ["x"], "y": ["y"], "xy": ["x", "y"]}[code]
 
 
+def loop_z(comp, L):
+    """Z entlang einer Bahn in Rasterkoordinaten L (N,2): bilinear aus der
+    korrigierten Fläche, plus Ausgleich des Durchhangs der Sehnen in den Zellen
+    (die gerade Verbindung kann sonst unter der Fläche liegen)."""
+    ny, nx = comp.shape
+    z, _ = _bilinear(comp, L[:, 0], L[:, 1], -1e9)
+    di, dj = np.diff(L[:, 0]), np.diff(L[:, 1])
+    ci = np.clip(np.floor((L[:-1, 0] + L[1:, 0]) / 2).astype(int), 0, ny - 2)
+    cj = np.clip(np.floor((L[:-1, 1] + L[1:, 1]) / 2).astype(int), 0, nx - 2)
+    dd = comp[ci, cj] - comp[ci, cj + 1] - comp[ci + 1, cj] + comp[ci + 1, cj + 1]
+    sag = np.maximum(0.0, -dd * di * dj) / 4.0
+    lift = np.zeros(len(z))
+    lift[:-1] = sag
+    lift[1:] = np.maximum(lift[1:], sag)
+    return z + lift
+
+
+def lift_to_surface(pts, g, comp, spacing=0.05):
+    """Prüft jedes Bahnstück dicht gegen die korrigierte Fläche und hebt beide
+    Endpunkte um die größte gefundene Unterschreitung an (garantiert kollisionsfrei
+    auch nach der Punktreduktion)."""
+    if len(pts) < 2:
+        return pts
+    a, b = pts[:-1], pts[1:]
+    L = np.hypot(b[:, 0] - a[:, 0], b[:, 1] - a[:, 1])
+    n = np.ceil(L / spacing).astype(np.int64) + 2
+    off = np.concatenate(([0], np.cumsum(n)[:-1]))
+    idx = np.repeat(np.arange(len(a)), n)
+    t = (np.arange(n.sum()) - off[idx]) / (n[idx] - 1)
+    q = a[idx] + (b - a)[idx] * t[:, None]
+    i, j = g.to_index(q[:, 0], q[:, 1])
+    zc, _ = _bilinear(comp, i, j, -1e9)
+    viol = np.maximum.reduceat(zc - q[:, 2], off)
+    viol = np.maximum(viol, 0.0)
+    lift = np.zeros(len(pts))
+    lift[:-1] = viol
+    lift[1:] = np.maximum(lift[1:], viol)
+    out = pts.copy()
+    out[:, 2] += lift
+    return out
+
+
+def _order_loops(loops, pos):
+    """Schleifen nach kürzestem Anfahrweg sortieren, Startpunkt jeweils auf den
+    nächstgelegenen Punkt drehen. Liefert (Liste, letzte Position)."""
+    out = []
+    loops = list(loops)
+    while loops:
+        if pos is None:
+            k, idx = 0, 0
+        else:
+            best = None
+            for li, L in enumerate(loops):
+                d2 = (L[:, 0] - pos[0]) ** 2 + (L[:, 1] - pos[1]) ** 2
+                j = int(np.argmin(d2))
+                if best is None or d2[j] < best[0]:
+                    best = (d2[j], li, j)
+            _, k, idx = best
+        L = np.roll(loops.pop(k), -idx, axis=0)
+        out.append(L)
+        pos = (L[0, 0], L[0, 1])
+    return out, pos
+
+
+def finishing_waterline(grid0, s, m, progress, tool):
+    """Höhenlinien (Wasserlinien): in dünnen Z-Stufen werden die Linien gleicher
+    Höhe der werkzeugkorrigierten Fläche abgefahren – die Bahnen folgen damit
+    allen Kanten und Formen im Relief. Flache Bereiche (wo die Höhenlinien weiter
+    als der Bahnabstand auseinanderliegen) werden optional zusätzlich gerastert."""
+    if grid0.mask is None:
+        g, allowed = grid0, None
+    else:
+        band = groove_width(s)
+        g, allowed = cam_grid(grid0, band, band / 2)
+    comp = compensate(g, tool, 0.0, lambda f, t: progress(0.25 * f, t))
+    # Höhenlinien nur am Werkstück, nicht an der Außenwand der Ringnut (Rohteil)
+    near = None
+    if allowed is not None:
+        near = chamfer_distance(g.mask, g.rx, g.ry) <= max(0.0, band - s["f_dia"] / 2 - 0.5)
+    dz = max(0.005, s["f_zstep"])
+    step = s["f_stepover"]
+    zmin = float(comp[allowed].min()) if allowed is not None else float(comp.min())
+    zmax = float(comp[allowed].max()) if allowed is not None else float(comp.max())
+    levels = []
+    lv = zmax - dz
+    while lv > zmin + 1e-6:
+        levels.append(lv)
+        lv -= dz
+    polys = []
+    pos = None
+    min_len = max(0.5, 2 * min(g.rx, g.ry))
+    for n, lv in enumerate(levels):
+        f = np.pad(comp - lv, 1, constant_values=1.0)      # Rand außen = „oberhalb“
+        loops = [L - 1.0 for L in marching_loops(f)]
+        keep = []
+        for L in loops:
+            L[:, 0] = np.clip(L[:, 0], 0, g.ny - 1)
+            L[:, 1] = np.clip(L[:, 1], 0, g.nx - 1)
+            if allowed is not None:
+                ii = np.round(L[:, 0]).astype(int)
+                jj = np.round(L[:, 1]).astype(int)
+                if near[ii, jj].mean() < 0.5:              # Wand des Rohteils: weglassen
+                    continue
+            seg = np.hypot(np.diff(L[:, 0]) * g.ry, np.diff(L[:, 1]) * g.rx).sum()
+            if seg < min_len:
+                continue
+            keep.append(L)
+        ordered, pos = _order_loops(keep, pos)
+        for L in ordered:
+            L = np.vstack((L, L[:1]))
+            x = L[:, 1] * g.rx - g.ox
+            y = (g.ny - 1 - L[:, 0]) * g.ry - g.oy
+            z = np.maximum(loop_z(comp, L), lv)
+            pts = simplify3d(np.column_stack((x, y, z)), max(0.5 * m["tol"], 0.002))
+            pts = lift_to_surface(pts, g, comp)
+            ij = (int(round(L[0, 0])), int(round(L[0, 1])))
+            polys.append(Poly(pts, ij, ij, -1e9, float(z[0]) + m["clearance"]))
+        if n % 3 == 0:
+            progress(0.25 + 0.6 * n / max(1, len(levels)), "Schlichten: Höhenlinien …")
+    if s["f_flat"]:
+        # flache Bereiche: Steigung so gering, dass Höhenlinien > Bahnabstand auseinander
+        gy, gx = np.gradient(comp, g.ry, g.rx)
+        flat = np.hypot(gx, gy) < dz / step
+        if allowed is not None:
+            flat &= allowed
+        gap = int(round(1.0 / g.rx))
+        flip = False
+        for I, J in line_indices(g, "x", step):
+            runs = [(a, b) for a, b in runs_of(flat[I, J], gap, 1)
+                    if (b - a) * g.rx >= 1.0]
+            if flip:
+                runs = runs[::-1]
+            for a, b in runs:
+                Ii, Jj = I[a:b + 1], J[a:b + 1]
+                if flip:
+                    Ii, Jj = Ii[::-1], Jj[::-1]
+                Z = comp[Ii, Jj]
+                polys.append(make_poly(g, Ii, Jj, Z, -1e9, float(Z[0]) + m["clearance"], m["tol"]))
+            if runs:
+                flip = not flip
+        progress(0.95, "Schlichten: flache Bereiche …")
+    return link_polys(polys, g, comp, 2.5 * step + s["f_dia"])
+
+
 def finishing_contour(grid0, s, m, progress, tool):
     """Konturparallel schlichten: geschlossene Ringbahnen im Bahnabstand parallel
     zum Umriss (Grundform bzw. Rechteck), von außen nach innen; Z folgt der
@@ -1165,22 +1309,12 @@ def finishing_contour(grid0, s, m, progress, tool):
                 y = (g.ny - 1 - L[:, 0]) * g.ry - g.oy
             L = np.vstack((L, L[:1]))
             x, y = np.append(x, x[0]), np.append(y, y[0])
-            z, _ = _bilinear(comp, L[:, 0], L[:, 1], 0.0)
-            # Sehne durch die Zelle kann unter der (bilinearen) Fläche liegen:
-            # Punkte um den Durchhang q/4 anheben -> kollisionsfrei.
-            di, dj = np.diff(L[:, 0]), np.diff(L[:, 1])
-            ci = np.clip(np.floor((L[:-1, 0] + L[1:, 0]) / 2).astype(int), 0, g.ny - 2)
-            cj = np.clip(np.floor((L[:-1, 1] + L[1:, 1]) / 2).astype(int), 0, g.nx - 2)
-            dd = comp[ci, cj] - comp[ci, cj + 1] - comp[ci + 1, cj] + comp[ci + 1, cj + 1]
-            sag = np.maximum(0.0, -dd * di * dj) / 4.0
-            lift = np.zeros(len(z))
-            lift[:-1] = sag
-            lift[1:] = np.maximum(lift[1:], sag)
-            z = z + lift
+            z = loop_z(comp, L)
             per = np.hypot(np.diff(x), np.diff(y)).sum()
             if per < 0.5 * step:
                 continue
             pts = simplify3d(np.column_stack((x, y, z)), max(0.5 * m["tol"], 0.002))
+            pts = lift_to_surface(pts, g, comp)
             ij = (int(round(L[0, 0])), int(round(L[0, 1])))
             polys.append(Poly(pts, ij, ij, -1e9, float(z[0]) + m["clearance"]))
             pos = (L[0, 0], L[0, 1])
@@ -1193,6 +1327,8 @@ def finishing_paths(grid, s, m, progress):
     tool = {"type": s["f_tool"], "dia": s["f_dia"], "angle": s["f_angle"]}
     if s["f_dir"] == "contour":
         return finishing_contour(grid, s, m, progress, tool)
+    if s["f_dir"] == "waterline":
+        return finishing_waterline(grid, s, m, progress, tool)
     progress(0.0, "Schlichten: Werkzeugkorrektur …")
     grid, allowed = cam_grid(grid, groove_width(s), groove_width(s) / 2)
     comp = compensate(grid, tool, 0.0, lambda f, t: progress(0.4 * f, t))
@@ -1476,7 +1612,8 @@ def write_stl(path, grid, base, step=1, ascii=False):
 TOOLS_R = [("flat", "Schaftfräser"), ("ball", "Kugelfräser")]
 TOOLS_F = [("ball", "Kugelfräser"), ("flat", "Schaftfräser"), ("vbit", "V-Fräser (Gravierstichel)")]
 DIRS = [("x", "X-Richtung"), ("y", "Y-Richtung"), ("xy", "Kreuzweise (X + Y)")]
-DIRS_F = DIRS + [("contour", "Konturparallel")]
+DIRS_F = DIRS + [("waterline", "Höhenlinien (Reliefkonturen)"),
+                 ("contour", "Umrissparallel")]
 
 PAGES = [
     ("Relief", [
@@ -1549,6 +1686,8 @@ PAGES = [
         ("f_dir", "Richtung / Strategie", "combo", "xy", DIRS_F),
         ("f_zigzag", "Zickzack (gleich- und gegenlauf)", "bool", True),
         ("f_stepover", "Bahnabstand [mm]", "num", 0.3, 0.01, 20, 0.05, 3),
+        ("f_zstep", "Höhenabstand Höhenlinien [mm]", "num", 0.1, 0.01, 5, 0.01, 3),
+        ("f_flat", "Flache Bereiche zusätzlich rastern", "bool", True),
         ("_h", "Technologie"),
         ("f_rpm", "Drehzahl [1/min]", "int", 20000, 0, 100000, 500, 0),
         ("f_feed", "Vorschub [mm/min]", "num", 1500, 1, 50000, 50, 0),
@@ -1741,8 +1880,10 @@ class ReliefApp(Gtk.Window):
                           "Abtragen: Erhebungen werden niedriger/schmaler (nie mehr Material).\n"
                           "Auffüllen: Vertiefungen werden flacher/schmaler (nie weniger Material).",
             "f_dir": "X / Y / Kreuzweise: gerade Rasterbahnen.\n"
-                     "Konturparallel: Ringbahnen parallel zum Umriss, von außen nach innen\n"
-                     "(bei Kreis konzentrische Kreise) - Frässpuren folgen der Form.",
+                     "Höhenlinien: folgt den Formen im Relief (Kanten, Räder, Scheiben …)\n"
+                     "in Z-Stufen; flache Flächen werden zusätzlich gerastert.\n"
+                     "Umrissparallel: Ringbahnen parallel zum äußeren Umriss.",
+            "f_zstep": "Z-Abstand zwischen zwei Höhenlinien. Kleiner = feiner, aber länger.",
             "circle_d": "Durchmesser des runden Sockels. 0 = so groß, dass das ganze Bild hineinpasst.",
         }
         for k, t in tips.items():
@@ -1908,7 +2049,9 @@ class ReliefApp(Gtk.Window):
                 self.widgets[k][0].set_sensitive(s["c_enable"])
         if "f_angle" in self.widgets:
             self.widgets["f_angle"][0].set_sensitive(s["f_enable"] and s["f_tool"] == "vbit")
-            self.widgets["f_zigzag"][0].set_sensitive(s["f_enable"] and s["f_dir"] != "contour")
+            self.widgets["f_zigzag"][0].set_sensitive(s["f_enable"] and s["f_dir"] in ("x", "y", "xy"))
+            for k in ("f_zstep", "f_flat"):
+                self.widgets[k][0].set_sensitive(s["f_enable"] and s["f_dir"] == "waterline")
         if "bg_thresh" in self.widgets:
             self.widgets["bg_thresh"][0].set_sensitive(s["shape"] == "white")
             self.widgets["shrink"][0].set_sensitive(s["shape"] in ("white", "alpha"))

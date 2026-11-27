@@ -60,8 +60,17 @@ python3 relief_cnc.py [bild.png]
    gefräst, damit sich das Teil anschließend aussägen lässt.
 3. Reiter **Schruppen** / **Schlichten**: Werkzeug, Richtung (X, Y oder kreuzweise),
    Zickzack oder Einwegfräsen, Zustellung, Bahnabstand, Aufmaß, Drehzahl, Vorschübe.
-   Schlichten zusätzlich **konturparallel**: Ringbahnen parallel zum Umriss, von außen nach innen
-   (beim Kreis konzentrische Kreise). Die Frässpuren folgen der Form statt eines Rasters.
+   Weitere Schlicht-Strategien:
+   * **Höhenlinien (Reliefkonturen)**: Der Fräser fährt in dünnen Z-Stufen („Höhenabstand“) die
+     Linien gleicher Höhe ab. Die Bahnen folgen damit allen Formen im Relief, beim Auto z. B.
+     Karosserie, Räder, Scheiben. Weil Höhenlinien auf flachen Flächen weit auseinanderliegen,
+     werden diese Bereiche optional zusätzlich gerastert („Flache Bereiche zusätzlich rastern“).
+   * **Umrissparallel**: Ringbahnen parallel zum äußeren Umriss, von außen nach innen (beim Kreis
+     konzentrische Kreise).
+
+   Alle Bahnen werden nach der Punktreduktion noch einmal dicht gegen die Oberfläche geprüft
+   und, wo nötig, minimal angehoben: Der Fräser unterschreitet die Sollfläche höchstens um die
+   eingestellte Toleranz.
    Die **3D-Ansicht** zeigt das Relief mit Sockel so, wie es gedruckt oder gefräst wird:
    linke Maustaste drehen, rechte/mittlere verschieben, Mausrad zoomen, Doppelklick setzt zurück.
    „Z-Überhöhung“ wirkt nur auf die Anzeige. Nach „Werkzeugwege berechnen“ werden Schrupp-,
