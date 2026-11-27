@@ -528,7 +528,8 @@ def simplify(pts, tol):
 
 
 def simplify3d(pts, tol):
-    """Punktreduktion mit echtem 3D-Abstand (für Konturen, die in XY gekrümmt sind)."""
+    """Punktreduktion für in XY gekrümmte Bahnen: ein Punkt darf entfallen, wenn er
+    sowohl in XY (senkrecht zur Sehne) als auch in Z höchstens 'tol' abweicht."""
     m = len(pts)
     if m < 3:
         return pts
@@ -540,13 +541,15 @@ def simplify3d(pts, tol):
         if b - a < 2:
             continue
         seg = pts[b] - pts[a]
-        L = np.linalg.norm(seg)
+        L2 = float(seg[0] ** 2 + seg[1] ** 2)
         v = pts[a + 1:b] - pts[a]
-        if L < 1e-12:
-            dist = np.linalg.norm(v, axis=1)
+        if L2 < 1e-18:
+            dist = np.linalg.norm(v, axis=1) + 1.0
         else:
-            t = np.clip(v @ seg / (L * L), 0, 1)
-            dist = np.linalg.norm(v - t[:, None] * seg, axis=1)
+            t = np.clip((v[:, 0] * seg[0] + v[:, 1] * seg[1]) / L2, 0, 1)
+            dxy = np.hypot(v[:, 0] - t * seg[0], v[:, 1] - t * seg[1])
+            dz = np.abs(v[:, 2] - t * seg[2])
+            dist = np.maximum(dxy, dz)
         k = int(np.argmax(dist))
         if dist[k] > tol:
             mid = a + 1 + k
@@ -812,8 +815,78 @@ def directions(code):
     return {"x": ["x"], "y": ["y"], "xy": ["x", "y"]}[code]
 
 
+def finishing_contour(grid0, s, m, progress, tool):
+    """Konturparallel schlichten: geschlossene Ringbahnen im Bahnabstand parallel
+    zum Umriss (Grundform bzw. Rechteck), von außen nach innen; Z folgt der
+    werkzeugkorrigierten Reliefoberfläche."""
+    if grid0.mask is None:
+        g = padded_grid(grid0, 3 * max(grid0.rx, grid0.ry))
+        top = 0.0                                  # nur innerhalb des Rechtecks
+    else:
+        band = groove_width(s)
+        g, _ = cam_grid(grid0, band, band / 2)
+        top = band                                 # inkl. Ringnut
+    comp = compensate(g, tool, 0.0, lambda f, t: progress(0.3 * f, t))
+    sd = signed_distance(g.mask, g.rx, g.ry)
+    step = s["f_stepover"]
+    levels = []
+    lv = top
+    while lv > float(sd.min()):
+        levels.append(lv)
+        lv -= step
+    polys = []
+    pos = None
+    for n, lv in enumerate(levels):
+        loops = marching_loops(sd - lv)
+        while loops:
+            if pos is None:
+                k, idx = 0, 0
+            else:
+                best = None
+                for li, L in enumerate(loops):
+                    d2 = (L[:, 0] - pos[0]) ** 2 + (L[:, 1] - pos[1]) ** 2
+                    j = int(np.argmin(d2))
+                    if best is None or d2[j] < best[0]:
+                        best = (d2[j], li, j)
+                _, k, idx = best
+            L = np.roll(loops.pop(k), -idx, axis=0)
+            x = L[:, 1] * g.rx - g.ox
+            y = (g.ny - 1 - L[:, 0]) * g.ry - g.oy
+            area = 0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)
+            if area > 0:                           # einheitlich im Uhrzeigersinn
+                L = np.vstack((L[:1], L[1:][::-1]))
+                x = L[:, 1] * g.rx - g.ox
+                y = (g.ny - 1 - L[:, 0]) * g.ry - g.oy
+            L = np.vstack((L, L[:1]))
+            x, y = np.append(x, x[0]), np.append(y, y[0])
+            z, _ = _bilinear(comp, L[:, 0], L[:, 1], 0.0)
+            # Sehne durch die Zelle kann unter der (bilinearen) Fläche liegen:
+            # Punkte um den Durchhang q/4 anheben -> kollisionsfrei.
+            di, dj = np.diff(L[:, 0]), np.diff(L[:, 1])
+            ci = np.clip(np.floor((L[:-1, 0] + L[1:, 0]) / 2).astype(int), 0, g.ny - 2)
+            cj = np.clip(np.floor((L[:-1, 1] + L[1:, 1]) / 2).astype(int), 0, g.nx - 2)
+            dd = comp[ci, cj] - comp[ci, cj + 1] - comp[ci + 1, cj] + comp[ci + 1, cj + 1]
+            sag = np.maximum(0.0, -dd * di * dj) / 4.0
+            lift = np.zeros(len(z))
+            lift[:-1] = sag
+            lift[1:] = np.maximum(lift[1:], sag)
+            z = z + lift
+            per = np.hypot(np.diff(x), np.diff(y)).sum()
+            if per < 0.5 * step:
+                continue
+            pts = simplify3d(np.column_stack((x, y, z)), max(0.5 * m["tol"], 0.002))
+            ij = (int(round(L[0, 0])), int(round(L[0, 1])))
+            polys.append(Poly(pts, ij, ij, -1e9, float(z[0]) + m["clearance"]))
+            pos = (L[0, 0], L[0, 1])
+        if n % 5 == 0:
+            progress(0.3 + 0.7 * n / len(levels), "Schlichten konturparallel …")
+    return link_polys(polys, g, comp, 2.5 * step + s["f_dia"])
+
+
 def finishing_paths(grid, s, m, progress):
     tool = {"type": s["f_tool"], "dia": s["f_dia"], "angle": s["f_angle"]}
+    if s["f_dir"] == "contour":
+        return finishing_contour(grid, s, m, progress, tool)
     progress(0.0, "Schlichten: Werkzeugkorrektur …")
     grid, allowed = cam_grid(grid, groove_width(s), groove_width(s) / 2)
     comp = compensate(grid, tool, 0.0, lambda f, t: progress(0.4 * f, t))
@@ -1085,6 +1158,7 @@ def write_stl(path, grid, base, step=1):
 TOOLS_R = [("flat", "Schaftfräser"), ("ball", "Kugelfräser")]
 TOOLS_F = [("ball", "Kugelfräser"), ("flat", "Schaftfräser"), ("vbit", "V-Fräser (Gravierstichel)")]
 DIRS = [("x", "X-Richtung"), ("y", "Y-Richtung"), ("xy", "Kreuzweise (X + Y)")]
+DIRS_F = DIRS + [("contour", "Konturparallel")]
 
 PAGES = [
     ("Relief", [
@@ -1104,18 +1178,19 @@ PAGES = [
         ("median", "Entrauschen (Median) [mm]", "num", 0.0, 0, 10, 0.1, 2),
         ("blur", "Weichzeichnen (Gauß) [mm]", "num", 0.0, 0, 20, 0.1, 2),
         ("slope", "Max. Flankenwinkel [°] (0 = aus)", "num", 0.0, 0, 89, 5, 0),
-        ("slope_mode", "Flankenbegrenzung", "combo", "mid",
-         [("mid", "Mittig (Kontur bleibt)"), ("cut", "Spitzen abtragen"),
-          ("add", "Material ergänzen")]),
+        ("slope_mode", "Flanken abflachen durch", "combo", "mid",
+         [("mid", "Beides (Kanten bleiben)"),
+          ("cut", "Abtragen"),
+          ("add", "Auffüllen")]),
         ("mirror", "Horizontal spiegeln", "bool", False),
         ("_h", "Grundform / Umriss"),
         ("shape", "Grundform", "combo", "rect",
-         [("rect", "Rechteck (ganzes Bild)"), ("ellipse", "Ellipse (ins Bild eingepasst)"),
-          ("circle", "Kreis (Durchmesser frei)"), ("white", "Weißen Hintergrund entfernen"),
-          ("alpha", "Aus Transparenz (Alphakanal)")]),
-        ("circle_d", "Kreisdurchmesser [mm] (0 = Bild passt ganz hinein)", "num", 0.0, 0, 5000, 1, 2),
-        ("img_dx", "Bild im Kreis verschieben X [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
-        ("img_dy", "Bild im Kreis verschieben Y [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
+         [("rect", "Rechteck (ganzes Bild)"), ("ellipse", "Ellipse (ins Bild)"),
+          ("circle", "Kreis (Ø frei)"), ("white", "Weißer Hintergrund weg"),
+          ("alpha", "Aus Transparenz")]),
+        ("circle_d", "Kreis-Ø [mm] (0 = automatisch)", "num", 0.0, 0, 5000, 1, 2),
+        ("img_dx", "Bild versetzen X [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
+        ("img_dy", "Bild versetzen Y [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
         ("bg_thresh", "Schwelle weißer Hintergrund", "num", 0.92, 0.5, 1.0, 0.01, 2),
         ("shrink", "Umriss verkleinern [mm]", "num", 0.3, 0, 20, 0.1, 2),
         ("_h", "Nullpunkt"),
@@ -1150,7 +1225,7 @@ PAGES = [
         ("f_angle", "Spitzenwinkel V-Fräser [°]", "num", 60.0, 5, 170, 5, 1),
         ("f_toolno", "Werkzeugnummer T", "int", 2, 1, 999, 1, 0),
         ("_h", "Strategie"),
-        ("f_dir", "Richtung", "combo", "xy", DIRS),
+        ("f_dir", "Richtung / Strategie", "combo", "xy", DIRS_F),
         ("f_zigzag", "Zickzack (gleich- und gegenlauf)", "bool", True),
         ("f_stepover", "Bahnabstand [mm]", "num", 0.3, 0.01, 20, 0.05, 3),
         ("_h", "Technologie"),
@@ -1166,7 +1241,7 @@ PAGES = [
         ("_h", "Strategie"),
         ("c_dir", "Fräsrichtung", "combo", "climb", [("climb", "Gleichlauf"), ("conv", "Gegenlauf")]),
         ("c_stepdown", "Zustellung Z [mm]", "num", 1.0, 0.05, 20, 0.1, 2),
-        ("c_through", "Durchstich unter Materialdicke [mm]", "num", 0.3, 0, 5, 0.1, 2),
+        ("c_through", "Durchstich [mm]", "num", 0.3, 0, 5, 0.1, 2),
         ("c_offset", "Aufmaß zur Kontur [mm]", "num", 0.0, -5, 10, 0.1, 2),
         ("_h", "Haltestege"),
         ("c_tabs", "Anzahl (0 = keine)", "int", 4, 0, 20, 1, 0),
@@ -1278,7 +1353,7 @@ class ReliefApp(Gtk.Window):
 
         right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         bar = Gtk.Box(spacing=8, margin=4)
-        bar.pack_start(Gtk.Label(label="Ansicht:"), False, False, 0)
+        bar.set_spacing(6)
         self.view_combo = Gtk.ComboBoxText()
         for vid, lbl in (("3d", "3D-Ansicht"), ("shade", "Schattiert (2D)"),
                          ("height", "Höhenbild"), ("orig", "Originalbild")):
@@ -1287,7 +1362,7 @@ class ReliefApp(Gtk.Window):
         self.view_combo.connect("changed", self.on_view_changed)
         bar.pack_start(self.view_combo, False, False, 0)
         self.zscale_box = Gtk.Box(spacing=4)
-        self.zscale_box.pack_start(Gtk.Label(label="Z-Überhöhung"), False, False, 0)
+        self.zscale_box.pack_start(Gtk.Label(label="Z ×"), False, False, 0)
         self.zscale = Gtk.SpinButton.new_with_range(0.5, 20, 0.5)
         self.zscale.set_digits(1)
         self.zscale.set_value(1.0)
@@ -1295,8 +1370,8 @@ class ReliefApp(Gtk.Window):
         self.zscale.connect("value-changed", lambda *_: self.area.queue_draw())
         self.zscale_box.pack_start(self.zscale, False, False, 0)
         bar.pack_start(self.zscale_box, False, False, 0)
-        self.chk_rough = Gtk.CheckButton(label="Schruppbahnen")
-        self.chk_finish = Gtk.CheckButton(label="Schlichtbahnen")
+        self.chk_rough = Gtk.CheckButton(label="Schruppen")
+        self.chk_finish = Gtk.CheckButton(label="Schlichten")
         self.chk_contour = Gtk.CheckButton(label="Kontur")
         self.chk_rapid = Gtk.CheckButton(label="Eilgänge")
         for c in (self.chk_rough, self.chk_finish, self.chk_contour, self.chk_rapid):
@@ -1336,12 +1411,35 @@ class ReliefApp(Gtk.Window):
         sb.pack_start(self.b_cancel, False, False, 0)
         root.pack_start(sb, False, False, 0)
 
+        tips = {
+            "slope": "Verändert die Reliefform: Keine Flanke wird steiler als dieser Winkel.\n"
+                     "Nadeln und senkrechte Wände werden zu schrägen Flanken (druck- und fräsbar).\n"
+                     "0 = aus. Hat nichts mit dem Fräsweg zu tun.",
+            "slope_mode": "Wie die zu steilen Flanken abgeflacht werden:\n"
+                          "Beides: halb abtragen, halb auffüllen - Kanten bleiben an ihrem Platz.\n"
+                          "Abtragen: Erhebungen werden niedriger/schmaler (nie mehr Material).\n"
+                          "Auffüllen: Vertiefungen werden flacher/schmaler (nie weniger Material).",
+            "f_dir": "X / Y / Kreuzweise: gerade Rasterbahnen.\n"
+                     "Konturparallel: Ringbahnen parallel zum Umriss, von außen nach innen\n"
+                     "(bei Kreis konzentrische Kreise) - Frässpuren folgen der Form.",
+            "circle_d": "Durchmesser des runden Sockels. 0 = so groß, dass das ganze Bild hineinpasst.",
+        }
+        for k, t in tips.items():
+            if k in self.widgets:
+                self.widgets[k][0].set_tooltip_text(t)
         self.update_sensitivity()
         self.show_all()
         if initial:
             self.open_image(initial)
 
     # ---------- Einstellungsseiten ----------
+    @staticmethod
+    def field_label(text):
+        lbl = Gtk.Label(label=text, xalign=0)
+        lbl.set_line_wrap(True)
+        lbl.set_max_width_chars(24)
+        return lbl
+
     def build_page(self, items):
         grid = Gtk.Grid(column_spacing=10, row_spacing=6, margin=10)
         row = 0
@@ -1381,7 +1479,7 @@ class ReliefApp(Gtk.Window):
                 if w.get_active_id() is None:
                     w.set_active(0)
                 w.connect("changed", self.on_setting, key)
-                grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
+                grid.attach(self.field_label(label), 0, row, 1, 1)
                 grid.attach(w, 1, row, 1, 1)
             else:
                 lo, hi, step, digits = it[4], it[5], it[6], it[7]
@@ -1389,8 +1487,9 @@ class ReliefApp(Gtk.Window):
                 w.set_digits(digits)
                 w.set_value(float(self.settings[key]))
                 w.set_hexpand(True)
+                w.set_width_chars(7)
                 w.connect("value-changed", self.on_setting, key)
-                grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
+                grid.attach(self.field_label(label), 0, row, 1, 1)
                 grid.attach(w, 1, row, 1, 1)
             if w is not None:
                 self.widgets[key] = (w, typ)
@@ -1468,6 +1567,7 @@ class ReliefApp(Gtk.Window):
                 self.widgets[k][0].set_sensitive(s["c_enable"])
         if "f_angle" in self.widgets:
             self.widgets["f_angle"][0].set_sensitive(s["f_enable"] and s["f_tool"] == "vbit")
+            self.widgets["f_zigzag"][0].set_sensitive(s["f_enable"] and s["f_dir"] != "contour")
         if "bg_thresh" in self.widgets:
             self.widgets["bg_thresh"][0].set_sensitive(s["shape"] == "white")
             self.widgets["shrink"][0].set_sensitive(s["shape"] != "rect")
@@ -1556,7 +1656,7 @@ class ReliefApp(Gtk.Window):
                                g.nx, g.ny))
         if s["shape"] == "alpha" and self.alpha is None:
             self.set_status("Das Bild hat keine Transparenz – Grundform „Aus Transparenz“ "
-                            "wirkt nicht. Tipp: „Weißen Hintergrund entfernen“ verwenden.")
+                            "wirkt nicht. Tipp: „Weißer Hintergrund weg“ verwenden.")
         elif s["shape"] != "rect" and g.mask is None:
             self.set_status("Kein Umriss gefunden – es wird das ganze Rechteck verwendet.")
         self.update_sensitivity()

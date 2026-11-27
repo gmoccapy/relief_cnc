@@ -27,8 +27,10 @@ python3 relief_cnc.py [bild.png]
    **Glättung gegen Spitzen** (wichtig bei Fotos):
    * *Entrauschen (Median)*: entfernt einzelne Ausreißer (Lichtreflexe, Bildrauschen), Kanten bleiben erhalten.
    * *Weichzeichnen (Gauß)*: rundet alles weich ab.
-   * *Max. Flankenwinkel*: keine Flanke wird steiler als der eingestellte Winkel, Nadeln werden zu
-     druckbaren Kegeln. Modus „Mittig“ lässt die Kontur an ihrem Platz.
+   * *Max. Flankenwinkel*: verändert die **Reliefform** (nicht den Fräsweg): Keine Flanke wird
+     steiler als der eingestellte Winkel, Nadeln werden zu druckbaren Kegeln.
+     „Flanken abflachen durch“: *Beides* = halb abtragen, halb auffüllen, Kanten bleiben an ihrem
+     Platz; *Abtragen* = Erhebungen werden schmaler; *Auffüllen* = Vertiefungen werden schmaler.
    * Startwerte für Fotos: Median 0,5–1 mm, Gauß 0,3–0,6 mm, Flankenwinkel 55–65°.
    **Grundform / Umriss** (z. B. für runde Medaillen und Plaketten):
    * *Rechteck*: das ganze Bild.
@@ -38,7 +40,7 @@ python3 relief_cnc.py [bild.png]
      verschieben X/Y“ versetzen. Die Fläche außerhalb des Bildes wird mit der Randfarbe des Bildes
      aufgefüllt (bei transparentem Hintergrund schwarz, sonst z. B. weiß). Breite/Höhe bestimmen
      weiterhin die Bildgröße.
-   * *Weißen Hintergrund entfernen*: helle Flächen, die mit dem Bildrand verbunden sind, werden
+   * *Weißer Hintergrund weg*: helle Flächen, die mit dem Bildrand verbunden sind, werden
      weggeschnitten. Weiße Schrift innerhalb der Form bleibt erhalten. Die Schwelle legt fest,
      was als „weiß“ gilt.
    * *Aus Transparenz*: transparente Bildbereiche liegen außerhalb (PNG mit Alphakanal).
@@ -50,6 +52,8 @@ python3 relief_cnc.py [bild.png]
    gefräst, damit sich das Teil anschließend aussägen lässt.
 3. Reiter **Schruppen** / **Schlichten**: Werkzeug, Richtung (X, Y oder kreuzweise),
    Zickzack oder Einwegfräsen, Zustellung, Bahnabstand, Aufmaß, Drehzahl, Vorschübe.
+   Schlichten zusätzlich **konturparallel**: Ringbahnen parallel zum Umriss, von außen nach innen
+   (beim Kreis konzentrische Kreise). Die Frässpuren folgen der Form statt eines Rasters.
    Die **3D-Ansicht** zeigt das Relief mit Sockel so, wie es gedruckt oder gefräst wird:
    linke Maustaste drehen, rechte/mittlere verschieben, Mausrad zoomen, Doppelklick setzt zurück.
    „Z-Überhöhung“ wirkt nur auf die Anzeige. Nach „Werkzeugwege berechnen“ werden Schrupp-,
