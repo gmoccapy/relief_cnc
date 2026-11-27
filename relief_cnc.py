@@ -561,18 +561,28 @@ def link_polys(polys, grid, comp, max_link):
     return out
 
 
-def cam_grid(grid, band):
+def cam_grid(grid, band, margin=0.0):
     """Für die Bahnberechnung: Außerhalb der Grundform bleibt das Rohteil stehen
     (Z = 0); nur ein Ring der Breite 'band' um die Form wird auf Relieftiefe
-    gefräst. Liefert (Grid, erlaubte Werkzeugmittelpunkte oder None)."""
+    gefräst. Das Raster wird dafür ringsum um band + margin erweitert, damit die
+    Ringnut nicht am Bildrand abgeschnitten wird.
+    Liefert (Grid, erlaubte Werkzeugmittelpunkte oder None)."""
     if grid.mask is None:
         return grid, None
     import copy
-    g = copy.copy(grid)
-    dist = chamfer_distance(grid.mask, grid.rx, grid.ry)
-    z = grid.z.copy()
+    px = int(math.ceil((band + margin) / grid.rx)) + 1
+    py = int(math.ceil((band + margin) / grid.ry)) + 1
+    mask = np.pad(grid.mask, ((py, py), (px, px)), constant_values=False)
+    z = np.pad(grid.z, ((py, py), (px, px)), constant_values=-grid.depth)
+    dist = chamfer_distance(mask, grid.rx, grid.ry)
     z[dist > band] = 0.0
-    g.z = z
+    g = copy.copy(grid)
+    g.z, g.mask = z, mask
+    g.ny, g.nx = z.shape
+    g.width = grid.width + 2 * px * grid.rx
+    g.height = grid.height + 2 * py * grid.ry
+    g.ox = grid.ox + px * grid.rx          # Weltkoordinaten bleiben unverändert
+    g.oy = grid.oy + py * grid.ry
     return g, dist <= band
 
 
@@ -589,7 +599,7 @@ def directions(code):
 def finishing_paths(grid, s, m, progress):
     tool = {"type": s["f_tool"], "dia": s["f_dia"], "angle": s["f_angle"]}
     progress(0.0, "Schlichten: Werkzeugkorrektur …")
-    grid, allowed = cam_grid(grid, groove_width(s))
+    grid, allowed = cam_grid(grid, groove_width(s), groove_width(s) / 2)
     comp = compensate(grid, tool, 0.0, lambda f, t: progress(0.4 * f, t))
     result = []
     dirs = directions(s["f_dir"])
@@ -623,7 +633,7 @@ def finishing_paths(grid, s, m, progress):
 def roughing_paths(grid, s, m, progress):
     tool = {"type": s["r_tool"], "dia": s["r_dia"], "angle": 90.0}
     progress(0.0, "Schruppen: Werkzeugkorrektur …")
-    grid, allowed = cam_grid(grid, groove_width(s))
+    grid, allowed = cam_grid(grid, groove_width(s), groove_width(s) / 2)
     comp = compensate(grid, tool, max(0.0, s["r_allow"]), lambda f, t: progress(0.3 * f, t))
     zbot = float(comp.min())
     levels = []
