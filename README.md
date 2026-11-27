@@ -32,7 +32,12 @@ python3 relief_cnc.py [bild.png]
    * Startwerte für Fotos: Median 0,5–1 mm, Gauß 0,3–0,6 mm, Flankenwinkel 55–65°.
    **Grundform / Umriss** (z. B. für runde Medaillen und Plaketten):
    * *Rechteck*: das ganze Bild.
-   * *Kreis / Ellipse*: in Breite × Höhe eingepasst (bei quadratischem Bild ein Kreis).
+   * *Ellipse*: in Breite × Höhe des Bildes eingepasst.
+   * *Kreis (Durchmesser frei)*: echter Kreis, auch bei breiten Bildern. Den Durchmesser stellst du
+     ein (0 = Bild passt ganz hinein). Das Bild liegt mittig und lässt sich mit „Bild im Kreis
+     verschieben X/Y“ versetzen. Die Fläche außerhalb des Bildes wird mit der Randfarbe des Bildes
+     aufgefüllt (bei transparentem Hintergrund schwarz, sonst z. B. weiß). Breite/Höhe bestimmen
+     weiterhin die Bildgröße.
    * *Weißen Hintergrund entfernen*: helle Flächen, die mit dem Bildrand verbunden sind, werden
      weggeschnitten. Weiße Schrift innerhalb der Form bleibt erhalten. Die Schwelle legt fest,
      was als „weiß“ gilt.

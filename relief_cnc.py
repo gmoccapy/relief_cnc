@@ -156,7 +156,7 @@ def compute_mask(a, alpha, s, rx, ry):
     ny, nx = a.shape
     if shape == "rect":
         return None
-    if shape == "ellipse":
+    if shape in ("ellipse", "circle"):
         yy, xx = np.mgrid[0:ny, 0:nx]
         u = (xx - (nx - 1) / 2) / ((nx - 1) / 2)
         v = (yy - (ny - 1) / 2) / ((ny - 1) / 2)
@@ -189,10 +189,39 @@ def build_heightmap(gray, s, alpha=None):
         g = g.transpose(Image.FLIP_LEFT_RIGHT)
         if alpha is not None:
             alpha = alpha.transpose(Image.FLIP_LEFT_RIGHT)
-    g = g.resize((nx, ny), Image.BICUBIC)
-    a = np.asarray(g, dtype=np.float64).clip(0.0, 1.0)
-    if alpha is not None:
-        alpha = np.asarray(alpha.resize((nx, ny), Image.BILINEAR), dtype=np.float64)
+    if s["shape"] == "circle":
+        # Kreis mit freiem Durchmesser: Bild mittig (verschiebbar) auf quadratischer
+        # Fläche; außerhalb des Bildes wird mit der Randfarbe des Bildes aufgefüllt.
+        D = s["circle_d"] if s["circle_d"] > 0 else math.hypot(W, H)
+        n = max(3, int(round(D / res)) + 1)
+        r = D / (n - 1)
+        nxi = max(2, int(round(W / r)) + 1)
+        nyi = max(2, int(round(H / r)) + 1)
+        ai = np.asarray(g.resize((nxi, nyi), Image.BICUBIC), dtype=np.float64).clip(0.0, 1.0)
+        border = np.concatenate((ai[0], ai[-1], ai[:, 0], ai[:, -1]))
+        a = np.full((n, n), float(np.median(border)))
+        j0 = int(round((n - nxi) / 2 + s["img_dx"] / r))
+        i0 = int(round((n - nyi) / 2 - s["img_dy"] / r))
+
+        def place(dst, src):
+            di0, dj0 = max(0, i0), max(0, j0)
+            di1, dj1 = min(n, i0 + nyi), min(n, j0 + nxi)
+            if di1 > di0 and dj1 > dj0:
+                dst[di0:di1, dj0:dj1] = src[di0 - i0:di1 - i0, dj0 - j0:dj1 - j0]
+
+        place(a, ai)
+        if alpha is not None:
+            al = np.zeros((n, n))
+            place(al, np.asarray(alpha.resize((nxi, nyi), Image.BILINEAR), dtype=np.float64))
+            alpha = al
+        W = H = D
+        nx = ny = n
+    else:
+        g = g.resize((nx, ny), Image.BICUBIC)
+        a = np.asarray(g, dtype=np.float64).clip(0.0, 1.0)
+        if alpha is not None:
+            alpha = np.asarray(alpha.resize((nx, ny), Image.BILINEAR), dtype=np.float64)
+    src = a.copy()
     rmin = min(W / (nx - 1), H / (ny - 1))
     mask = compute_mask(a, alpha, s, W / (nx - 1), H / (ny - 1))
     if mask is not None:
@@ -224,6 +253,7 @@ def build_heightmap(gray, s, alpha=None):
         z[~mask] = -s["depth"]
     grid = Grid(z, W, H, s["depth"], s["origin"])
     grid.mask = mask
+    grid.src = src            # Bild in Rasterauflösung (für die Ansicht „Originalbild“)
     return grid
 
 
@@ -1080,8 +1110,12 @@ PAGES = [
         ("mirror", "Horizontal spiegeln", "bool", False),
         ("_h", "Grundform / Umriss"),
         ("shape", "Grundform", "combo", "rect",
-         [("rect", "Rechteck (ganzes Bild)"), ("ellipse", "Kreis / Ellipse"),
-          ("white", "Weißen Hintergrund entfernen"), ("alpha", "Aus Transparenz (Alphakanal)")]),
+         [("rect", "Rechteck (ganzes Bild)"), ("ellipse", "Ellipse (ins Bild eingepasst)"),
+          ("circle", "Kreis (Durchmesser frei)"), ("white", "Weißen Hintergrund entfernen"),
+          ("alpha", "Aus Transparenz (Alphakanal)")]),
+        ("circle_d", "Kreisdurchmesser [mm] (0 = Bild passt ganz hinein)", "num", 0.0, 0, 5000, 1, 2),
+        ("img_dx", "Bild im Kreis verschieben X [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
+        ("img_dy", "Bild im Kreis verschieben Y [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
         ("bg_thresh", "Schwelle weißer Hintergrund", "num", 0.92, 0.5, 1.0, 0.01, 2),
         ("shrink", "Umriss verkleinern [mm]", "num", 0.3, 0, 20, 0.1, 2),
         ("_h", "Nullpunkt"),
@@ -1159,7 +1193,7 @@ PAGES = [
     ]),
 ]
 
-RELIEF_KEYS = {"shape", "bg_thresh", "shrink",
+RELIEF_KEYS = {"shape", "bg_thresh", "shrink", "circle_d", "img_dx", "img_dy",
                "width", "height", "res", "depth", "invert", "normalize", "gamma",
                "blur", "mirror", "origin", "median", "slope", "slope_mode"}
 MACHINE_KEYS = ("safe_z", "clearance", "tol", "rapid", "g64", "g43",
@@ -1437,6 +1471,8 @@ class ReliefApp(Gtk.Window):
         if "bg_thresh" in self.widgets:
             self.widgets["bg_thresh"][0].set_sensitive(s["shape"] == "white")
             self.widgets["shrink"][0].set_sensitive(s["shape"] != "rect")
+            for k in ("circle_d", "img_dx", "img_dy"):
+                self.widgets[k][0].set_sensitive(s["shape"] == "circle")
         has = self.grid is not None
         self.b_calc.set_sensitive(has and not self.busy)
         self.exp_button.set_sensitive(has and not self.busy)
@@ -1508,12 +1544,16 @@ class ReliefApp(Gtk.Window):
         self.shade = hillshade(self.grid)
         gy, gx = np.gradient(self.grid.z, self.grid.ry, self.grid.rx)
         self.grads = (gx, -gy)
-        self.pix_cache = {k: v for k, v in self.pix_cache.items() if k == "orig"}
+        self.pix_cache = {}
         self.paths.clear()
         g = self.grid
         self.set_status("Relief %s × %s × %s mm, Raster %d × %d Punkte (%.3f mm)%s"
                         % (fmt(g.width), fmt(g.height), fmt(s["depth"]), g.nx, g.ny,
                            g.rx, "" if ndi else "  –  Hinweis: scipy nicht installiert, Berechnung langsamer"))
+        if s["shape"] == "circle":
+            self.set_status("Kreis Ø %s mm, Bild %s × %s mm, Tiefe %s mm, Raster %d × %d Punkte"
+                            % (fmt(g.width), fmt(s["width"]), fmt(s["height"]), fmt(s["depth"]),
+                               g.nx, g.ny))
         if s["shape"] == "alpha" and self.alpha is None:
             self.set_status("Das Bild hat keine Transparenz – Grundform „Aus Transparenz“ "
                             "wirkt nicht. Tipp: „Weißen Hintergrund entfernen“ verwenden.")
@@ -1528,12 +1568,11 @@ class ReliefApp(Gtk.Window):
         if mode in self.pix_cache:
             return self.pix_cache[mode]
         if mode == "orig":
-            src = self.gray.transpose(Image.FLIP_LEFT_RIGHT) if self.settings["mirror"] else self.gray
-            w, h = src.size
-            f = min(1.0, 1600.0 / max(w, h))
-            src = src.resize((max(1, int(w * f)), max(1, int(h * f))), Image.BILINEAR)
-            a = (np.asarray(src, dtype=np.float32) * 255).clip(0, 255).astype(np.uint8)
+            g = self.grid
+            a = (g.src * 255).clip(0, 255).astype(np.uint8)
             rgb = np.dstack((a, a, a))
+            if g.mask is not None:
+                rgb[~g.mask] = (46, 46, 51)
         else:
             g = self.grid
             if mode == "height":
