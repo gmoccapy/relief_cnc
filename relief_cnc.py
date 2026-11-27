@@ -174,9 +174,12 @@ def compute_mask(a, alpha, s, rx, ry):
             edge = edge[edge > 0]
             bg = np.isin(lab, edge)
             if s["bg_holes"] and nlab:
-                # eingeschlossene weiße Flächen ab Mindestgröße ebenfalls entfernen (Löcher)
-                area = ndi.sum(np.ones_like(lab), lab, np.arange(1, nlab + 1)) * rx * ry
-                big = np.nonzero(area >= s["bg_hole_min"])[0] + 1
+                # eingeschlossene weiße Flächen ab Mindestgröße ebenfalls entfernen (Löcher).
+                # Mindestgröße als Anteil an der Werkstückfläche -> unabhängig vom Maßstab
+                area = ndi.sum(np.ones_like(lab), lab, np.arange(1, nlab + 1))
+                part = float((~bg).sum())
+                big = np.nonzero(area >= part * s["bg_hole_pct"] / 100.0)[0] + 1
+                big = big[~np.isin(big, edge)]
                 bg |= np.isin(lab, big)
         m = ~bg
     if shape in ("white", "alpha") and s["shrink"] > 0 and m.any() and not m.all():
@@ -1764,8 +1767,8 @@ PAGES = [
         ("img_dx", "Bild versetzen X [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
         ("img_dy", "Bild versetzen Y [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
         ("bg_thresh", "Schwelle weißer Hintergrund", "num", 0.92, 0.5, 1.0, 0.01, 2),
-        ("bg_holes", "Innere weiße Flächen als Loch", "bool", False),
-        ("bg_hole_min", "Loch-Mindestgröße [mm²]", "num", 5.0, 0.1, 10000, 1, 1),
+        ("bg_holes", "Innere weiße Flächen als Loch", "bool", True),
+        ("bg_hole_pct", "Loch-Mindestgröße [% der Fläche]", "num", 0.2, 0.001, 50, 0.05, 3),
         ("shrink", "Umriss verkleinern [mm]", "num", 0.3, 0, 20, 0.1, 2),
         ("_h", "Nullpunkt"),
         ("origin", "Nullpunkt XY", "combo", "ll", [("ll", "Unten links"), ("center", "Mitte")]),
@@ -1846,7 +1849,7 @@ PAGES = [
     ]),
 ]
 
-RELIEF_KEYS = {"shape", "bg_thresh", "bg_holes", "bg_hole_min", "shrink", "circle_d", "img_dx", "img_dy", "dxf_file", "dxf_scale",
+RELIEF_KEYS = {"shape", "bg_thresh", "bg_holes", "bg_hole_pct", "shrink", "circle_d", "img_dx", "img_dy", "dxf_file", "dxf_scale",
                "width", "height", "res", "depth", "invert", "normalize", "gamma",
                "blur", "mirror", "origin", "median", "slope", "slope_mode"}
 MACHINE_KEYS = ("safe_z", "clearance", "tol", "rapid", "g64", "g43",
@@ -2027,7 +2030,9 @@ class ReliefApp(Gtk.Window):
             "f_zstep": "Z-Abstand zwischen zwei Höhenlinien. Kleiner = feiner, aber länger.",
             "bg_holes": "Weiße Flächen, die ganz vom Motiv umschlossen sind (z. B. das Loch einer\n"
                         "Anhänger-Lasche), werden ebenfalls entfernt und damit zu Löchern.\n"
-                        "Kleinere Flächen als die Mindestgröße (z. B. weiße Schrift) bleiben erhalten.",
+                        "Kleinere Flächen als die Mindestgröße (z. B. weiße Schrift) bleiben erhalten.\n"
+                        "Die Mindestgröße ist ein Anteil an der Werkstückfläche und hängt daher\n"
+                        "nicht von der eingestellten Größe ab.",
             "circle_d": "Durchmesser des runden Sockels. 0 = so groß, dass das ganze Bild hineinpasst.",
         }
         for k, t in tips.items():
@@ -2205,7 +2210,7 @@ class ReliefApp(Gtk.Window):
         if "bg_thresh" in self.widgets:
             self.widgets["bg_thresh"][0].set_sensitive(s["shape"] == "white")
             self.widgets["bg_holes"][0].set_sensitive(s["shape"] == "white")
-            self.widgets["bg_hole_min"][0].set_sensitive(s["shape"] == "white" and s["bg_holes"])
+            self.widgets["bg_hole_pct"][0].set_sensitive(s["shape"] == "white" and s["bg_holes"])
             self.widgets["shrink"][0].set_sensitive(s["shape"] in ("white", "alpha"))
             self.widgets["circle_d"][0].set_sensitive(s["shape"] == "circle")
             for k in ("img_dx", "img_dy"):
@@ -2821,10 +2826,13 @@ class ReliefApp(Gtk.Window):
         dlg.add_filter(flt)
 
     def on_project_new(self, *_):
-        """Alles auf Standard zurücksetzen (außer den Maschineneinstellungen)."""
-        st = defaults()
-        for k in MACHINE_KEYS:
-            st[k] = self.settings[k]
+        """Reiter „Relief“ auf Standard zurücksetzen; Werkzeug-, Bearbeitungs- und
+        Maschinendaten (alle anderen Reiter) bleiben erhalten."""
+        st = dict(self.settings)
+        d = defaults()
+        for it in PAGES[0][1]:
+            if it[0] != "_h" and it[0] in d:
+                st[it[0]] = d[it[0]]
         for k in self.widgets:
             if k in st:
                 self.set_widget(k, st[k])

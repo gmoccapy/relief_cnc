@@ -43,9 +43,10 @@ python3 relief_cnc.py [bild.png]
    * *Weißer Hintergrund weg*: helle Flächen, die mit dem Bildrand verbunden sind, werden
      weggeschnitten. Weiße Schrift innerhalb der Form bleibt erhalten. Die Schwelle legt fest,
      was als „weiß“ gilt.
-     Mit **„Innere weiße Flächen als Loch“** werden auch ganz umschlossene weiße Flächen ab der
-     „Loch-Mindestgröße“ entfernt, z. B. das Loch einer Anhänger-Lasche. Kleinere weiße Flächen
-     (z. B. Schrift) bleiben erhalten. Bei „Weißer Hintergrund weg“ und „Aus Transparenz“ wird
+     Mit **„Innere weiße Flächen als Loch“** (Standard: an) werden auch ganz umschlossene weiße
+     Flächen ab der „Loch-Mindestgröße“ entfernt, z. B. das Loch einer Anhänger-Lasche. Die
+     Mindestgröße ist ein Anteil an der Werkstückfläche (Standard 0,2 %) und hängt daher nicht
+     vom Maßstab ab. Kleinere weiße Flächen (z. B. Schrift) bleiben erhalten. Bei „Weißer Hintergrund weg“ und „Aus Transparenz“ wird
      das Raster auf das Werkstück zugeschnitten. Nullpunkt und Maße beziehen sich dann auf das
      Werkstück, die Statuszeile zeigt dessen Größe. Breite/Höhe gelten weiterhin für das ganze Bild.
    * *Aus Transparenz*: transparente Bildbereiche liegen außerhalb (PNG mit Alphakanal).
@@ -98,8 +99,8 @@ ein- und ausblenden. Die Eilgänge zeigen den Weg aller berechneten Bearbeitunge
 
 ## Projekte
 
-**Projekt ▾ → Neues Projekt** (Strg+N) setzt alle Einstellungen außer denen im Reiter
-„Maschine“ zurück. Wird ein neues Bild geöffnet, beginnt ebenfalls ein neues Projekt: Beim
+**Projekt ▾ → Neues Projekt** (Strg+N) setzt nur den Reiter „Relief“ zurück. Werkzeug-,
+Bearbeitungs- und Maschinendaten bleiben erhalten. Wird ein neues Bild geöffnet, beginnt ebenfalls ein neues Projekt: Beim
 Speichern wird der Bildname als Projektname vorgeschlagen.
 
 Über **Projekt ▾** (oder Strg+O / Strg+S) werden alle Einstellungen zusammen mit Bild, DXF-Datei
