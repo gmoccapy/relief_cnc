@@ -471,9 +471,22 @@ def rasterize_loops(loops, xmin, ymax, r, nx, ny):
     return (np.cumsum(cnt, axis=1)[:, :nx] % 2).astype(bool)
 
 
+def grid_sd(grid):
+    """Geglätteter vorzeichenbehafteter Abstand zum Umriss [mm] (außen positiv),
+    zwischengespeichert. Grundlage für glatte Kanten in STL und Vorschau."""
+    if grid.mask is None:
+        return None
+    if getattr(grid, "_sd", None) is None:
+        p = 3
+        m = np.pad(grid.mask, p, constant_values=False)
+        grid._sd = signed_distance(m, grid.rx, grid.ry)[p:-p, p:-p]
+    return grid._sd
+
+
 def build_heightmap(gray, s, alpha=None):
     W, H, res = s["width"], s["height"], s["res"]
     dxf_mask = None
+    outline = None            # exakte Umrisslinien (lokal, mm ab unterer linker Ecke)
     nx = max(2, int(round(W / res)) + 1)
     ny = max(2, int(round(H / res)) + 1)
     g = gray
@@ -524,6 +537,10 @@ def build_heightmap(gray, s, alpha=None):
             alpha = al
         if s["shape"] == "dxf":
             dxf_mask = rasterize_loops(loops, xmin, ymin + DH, r, nxc, nyc)
+            outline = [L - np.array([xmin, ymin]) for L in loops]
+        else:
+            t = np.linspace(0, 2 * math.pi, 1441)[:-1]
+            outline = [np.column_stack((DW / 2 + DW / 2 * np.cos(t), DH / 2 + DW / 2 * np.sin(t)))]
         W, H = DW, DH
         nx, ny = nxc, nyc
     else:
@@ -577,6 +594,10 @@ def build_heightmap(gray, s, alpha=None):
     grid = Grid(z, W, H, s["depth"], s["origin"])
     grid.mask = mask
     grid.src = src            # Bild in Rasterauflösung (für die Ansicht „Originalbild“)
+    if s["shape"] == "ellipse":
+        t = np.linspace(0, 2 * math.pi, 1441)[:-1]
+        outline = [np.column_stack((W / 2 + W / 2 * np.cos(t), H / 2 + H / 2 * np.sin(t)))]
+    grid.outline = outline if mask is not None else None
     return grid
 
 
@@ -693,10 +714,17 @@ def render3d(grid, base, W, H, az, el, zoom=1.0, pan=(0.0, 0.0), zscale=1.0, gra
     Y = cy + us * Rv[1] + vs * Dv[1]
     fj = X / grid.rx
     fi = (grid.ny - 1) - Y / grid.ry
-    Z, inside = _bilinear(grid.z, fi, fj, zb)
+    zsrc = grid.z
     if grid.mask is not None:
-        mval, _ = _bilinear(grid.mask.astype(np.float32), fi, fj, 0.0)
-        inside &= mval >= 0.5
+        # außerhalb mit dem nächsten Randwert auffüllen, damit die Kante beim
+        # Interpolieren nicht absackt (nur für die Anzeige)
+        if getattr(grid, "_zfill", None) is None:
+            grid._zfill = fill_outside(grid.z, grid.mask)
+        zsrc = grid._zfill
+    Z, inside = _bilinear(zsrc, fi, fj, zb)
+    if grid.mask is not None:
+        sdv, _ = _bilinear(grid_sd(grid), fi, fj, 1e9)
+        inside &= sdv < 0
         Z = np.where(inside, Z, zb)
     Z = Z * zscale
     ytop = H / 2 + pan[1] - s * (vs * se + (Z - cz) * ce)
@@ -1682,15 +1710,61 @@ def write_stl(path, grid, base, step=1, ascii=False):
     Mf = M.ravel()
     F = np.concatenate((t1.reshape(-1, 3), t2.reshape(-1, 3)))
     F = F[Mf[F].all(axis=1)]
-    Vf = V.reshape(-1, 3)
-    Vb = Vf.copy()
-    Vb[:, 2] = 0.0
-    tris = [Vf[F], Vb[F[:, ::-1]]]
+    Vf = V.reshape(-1, 3).copy()
     # Randkanten = Kanten, die nur in einem Dreieck vorkommen -> Seitenwand
     E = np.concatenate((F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]))
     key = np.minimum(E[:, 0], E[:, 1]) * (ny * nx) + np.maximum(E[:, 0], E[:, 1])
     _, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
     B = E[cnt[inv] == 1]
+    sd = grid_sd(grid)
+    outline = getattr(grid, "outline", None)
+    if outline is not None and len(B):
+        # exakte Form bekannt (Kreis, Ellipse, DXF): Randpunkte auf die Kontur projizieren
+        bi = np.unique(B)
+        P = Vf[bi, :2] + np.array([grid.ox, grid.oy])          # lokal
+        A = np.vstack([L for L in outline])
+        Bp = np.vstack([np.roll(L, -1, axis=0) for L in outline])
+        AB = Bp - A
+        ab2 = np.maximum((AB ** 2).sum(1), 1e-18)
+        best = np.full(len(P), np.inf)
+        proj = P.copy()
+        for k in range(0, len(P), 2000):
+            p = P[k:k + 2000, None, :]
+            t = np.clip(((p - A) * AB).sum(2) / ab2, 0, 1)
+            q = A + t[..., None] * AB
+            d2 = ((p - q) ** 2).sum(2)
+            j = np.argmin(d2, axis=1)
+            best[k:k + 2000] = d2[np.arange(len(j)), j]
+            proj[k:k + 2000] = q[np.arange(len(j)), j]
+        lim = 1.0 * max(grid.rx, grid.ry) * step
+        dxy = proj - P
+        dl = np.hypot(dxy[:, 0], dxy[:, 1])
+        f = np.minimum(1.0, lim / np.maximum(dl, 1e-12))[:, None]
+        Vf[bi, :2] += dxy * f
+    elif sd is not None and len(B):
+        # Randpunkte auf den geglätteten Umriss schieben -> glatte Seitenwand
+        # statt Pixeltreppe (je max. eine Rasterweite)
+        bi = np.unique(B)
+        gi, gj = np.gradient(sd, grid.ry, grid.rx)
+        x, y = Vf[bi, 0].copy(), Vf[bi, 1].copy()
+        lim = 1.0 * max(grid.rx, grid.ry) * step
+        for _ in range(3):
+            fi, fj = grid.to_index(x, y)
+            d, _ = _bilinear(sd, fi, fj, 0.0)
+            dgi, _ = _bilinear(gi, fi, fj, 0.0)
+            dgj, _ = _bilinear(gj, fi, fj, 0.0)
+            gx, gy = dgj, -dgi
+            gn = np.maximum(np.hypot(gx, gy), 1e-9)
+            x = x - d * gx / gn
+            y = y - d * gy / gn
+        dx, dy = x - Vf[bi, 0], y - Vf[bi, 1]
+        dl = np.hypot(dx, dy)
+        f = np.minimum(1.0, lim / np.maximum(dl, 1e-12))
+        Vf[bi, 0] += dx * f
+        Vf[bi, 1] += dy * f
+    Vb = Vf.copy()
+    Vb[:, 2] = 0.0
+    tris = [Vf[F], Vb[F[:, ::-1]]]
     P, Q = Vf[B[:, 0]], Vf[B[:, 1]]
     Pb, Qb = Vb[B[:, 0]], Vb[B[:, 1]]
     tris.append(np.stack((Pb, Qb, Q), axis=1))

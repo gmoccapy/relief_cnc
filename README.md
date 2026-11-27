@@ -117,7 +117,9 @@ starten: `python3 relief_cnc.py mein_projekt.rcnc`.
 * Verbindungen zwischen benachbarten Bahnen werden ohne Rückzug gefahren, auf der Höhe der
   höchsten Stelle dazwischen.
 * Punktreduktion mit fester Z-Toleranz, `G64 P…` für flüssige Bahnsteuerung.
-* STL-Ausgabe als geschlossener, wasserdichter Körper mit Sockel.
+* STL-Ausgabe als geschlossener, wasserdichter Körper mit Sockel. Die Seitenwand folgt bei
+  Kreis, Ellipse und DXF exakt der Sollkontur, bei Weiß-/Transparenz-Erkennung einem
+  geglätteten Umriss (keine Pixeltreppe).
   Wahlweise binär (klein) oder als Text/ASCII (größer, aber von praktisch jedem Programm lesbar).
   Mit „STL-Ausdünnung“ 2 wird die Datei etwa viermal kleiner.
 * Die Einstellungen werden in `~/.config/relief-cnc/settings.json` gespeichert.
