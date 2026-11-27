@@ -1,0 +1,1558 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ReliefCNC – wandelt Fotos und Grafiken in ein Relief um und exportiert
+es als STL oder als LinuxCNC-G-Code (3 Achsen) mit Schrupp- und
+Schlichtbearbeitung (X, Y oder kreuzweise).
+
+Abhängigkeiten: python3, python3-gi (GTK 3), python3-gi-cairo,
+                python3-numpy, python3-pil, optional python3-scipy (schneller)
+
+Konventionen:
+  * Helle Bildpunkte = hoch, dunkle = tief (umkehrbar).
+  * Interne Z-Werte: Werkstückoberfläche = 0, Relieftiefe = -Tiefe.
+  * Nullpunkt XY unten links oder in der Bildmitte.
+"""
+
+import json
+import math
+import os
+import sys
+import threading
+import time
+
+import numpy as np
+from PIL import Image
+
+try:
+    from scipy import ndimage as ndi
+except Exception:          # scipy ist optional
+    ndi = None
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, Gdk, GLib, GdkPixbuf   # noqa: E402
+import cairo                                           # noqa: E402
+
+APP_NAME = "ReliefCNC"
+CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".config", "relief-cnc",
+                           "settings.json")
+
+
+class Cancelled(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------
+#  Bild -> Höhenkarte
+# ---------------------------------------------------------------------------
+
+def load_gray(path):
+    """Lädt ein Bild und liefert ein PIL-Bild im Modus 'F' mit Werten 0..1."""
+    img = Image.open(path)
+    img.load()
+    if img.mode in ("I", "I;16", "I;16B", "I;16L", "F"):
+        a = np.array(img, dtype=np.float64)
+        lo, hi = float(a.min()), float(a.max())
+        a = (a - lo) / (hi - lo) if hi > lo else np.zeros_like(a)
+        return Image.fromarray(a.astype(np.float32), "F")
+    if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and
+                                           "transparency" in img.info):
+        img = img.convert("RGBA")
+        bg = Image.new("RGBA", img.size, (0, 0, 0, 255))   # transparent = tief
+        img = Image.alpha_composite(bg, img)
+    a = np.asarray(img.convert("L"), dtype=np.float32) / 255.0
+    return Image.fromarray(a, "F")
+
+
+def gaussian_blur(a, sy, sx):
+    if sx <= 0 and sy <= 0:
+        return a
+    if ndi is not None:
+        return ndi.gaussian_filter(a, (sy, sx), mode="nearest")
+    out = a
+    for axis, s in ((0, sy), (1, sx)):
+        if s <= 0:
+            continue
+        r = max(1, int(3 * s))
+        k = np.exp(-0.5 * (np.arange(-r, r + 1) / s) ** 2)
+        k /= k.sum()
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (r, r)
+        p = np.pad(out, pad, mode="edge")
+        acc = np.zeros_like(out)
+        n = out.shape[axis]
+        for idx, w in enumerate(k):
+            sl = [slice(None), slice(None)]
+            sl[axis] = slice(idx, idx + n)
+            acc += w * p[tuple(sl)]
+        out = acc
+    return out
+
+
+class Grid:
+    """Höhenraster mit Weltkoordinaten (mm)."""
+
+    def __init__(self, z, width, height, depth, origin):
+        self.z = z
+        self.ny, self.nx = z.shape
+        self.width = width
+        self.height = height
+        self.depth = depth
+        self.rx = width / (self.nx - 1)
+        self.ry = height / (self.ny - 1)
+        if origin == "center":
+            self.ox, self.oy = width / 2.0, height / 2.0
+        else:
+            self.ox, self.oy = 0.0, 0.0
+
+    def xw(self, j):
+        return np.asarray(j) * self.rx - self.ox
+
+    def yw(self, i):
+        return (self.ny - 1 - np.asarray(i)) * self.ry - self.oy
+
+    def to_index(self, x, y):
+        j = (x + self.ox) / self.rx
+        i = (self.ny - 1) - (y + self.oy) / self.ry
+        return i, j
+
+
+def build_heightmap(gray, s):
+    W, H, res = s["width"], s["height"], s["res"]
+    nx = max(2, int(round(W / res)) + 1)
+    ny = max(2, int(round(H / res)) + 1)
+    g = gray
+    if s["mirror"]:
+        g = g.transpose(Image.FLIP_LEFT_RIGHT)
+    g = g.resize((nx, ny), Image.BICUBIC)
+    a = np.asarray(g, dtype=np.float64).clip(0.0, 1.0)
+    rmin = min(W / (nx - 1), H / (ny - 1))
+    if s["median"] > 0:                       # Entrauschen: entfernt Einzelspitzen
+        k = max(3, int(round(s["median"] / rmin)) | 1)
+        if ndi is not None:
+            a = ndi.median_filter(a, size=k, mode="nearest")
+        else:
+            from PIL import ImageFilter
+            a = np.asarray(Image.fromarray(a.astype(np.float32), "F")
+                           .filter(ImageFilter.MedianFilter(min(k, 25))), dtype=np.float64)
+    if s["blur"] > 0:
+        a = gaussian_blur(a, s["blur"] / (H / (ny - 1)), s["blur"] / (W / (nx - 1)))
+    if s["normalize"]:
+        lo, hi = a.min(), a.max()
+        if hi - lo > 1e-9:
+            a = (a - lo) / (hi - lo)
+    if s["invert"]:
+        a = 1.0 - a
+    if abs(s["gamma"] - 1.0) > 1e-6:
+        a = np.power(a, s["gamma"])
+    z = (a - 1.0) * s["depth"]               # weiß = 0, schwarz = -Tiefe
+    if 0 < s["slope"] < 90:
+        z = limit_slope(z, W / (nx - 1), H / (ny - 1), s["slope"], s["slope_mode"])
+    return Grid(z, W, H, s["depth"], s["origin"])
+
+
+def _cone_cut(z, rx, ry, k):
+    """Senkt z so weit ab, dass |dz| <= k * Abstand zu allen 8 Nachbarn gilt
+    (Chamfer-Verfahren: je ein Durchlauf von oben nach unten und zurück)."""
+    z = z.copy()
+    ny, nx = z.shape
+    kx, ky, kd = k * rx, k * ry, k * math.hypot(rx, ry)
+    ramp = kx * np.arange(nx)
+
+    def horiz(row):
+        row = np.minimum(row, ramp + np.minimum.accumulate(row - ramp))
+        r = row[::-1]
+        r = np.minimum(r, ramp + np.minimum.accumulate(r - ramp))
+        return r[::-1]
+
+    for order in (range(ny), range(ny - 1, -1, -1)):
+        prev = None
+        for i in order:
+            row = z[i]
+            if prev is not None:
+                row = np.minimum(row, prev + ky)
+                row[1:] = np.minimum(row[1:], prev[:-1] + kd)
+                row[:-1] = np.minimum(row[:-1], prev[1:] + kd)
+            row = horiz(row)
+            z[i] = row
+            prev = row
+    return z
+
+
+def _cone_pass(z, rx, ry, k, sign):
+    return _cone_cut(z, rx, ry, k) if sign > 0 else -_cone_cut(-z, rx, ry, k)
+
+
+def limit_slope(z, rx, ry, angle, mode="mid"):
+    """Begrenzt den Flankenwinkel (verhindert Nadeln/Spitzen).
+    mode: 'cut' = Spitzen abtragen, 'add' = Material ergänzen, 'mid' = Mittelwert
+    (Konturen bleiben an ihrem Ort)."""
+    k = math.tan(math.radians(angle))
+    if mode == "cut":
+        r = _cone_pass(z, rx, ry, k, +1)
+    elif mode == "add":
+        r = _cone_pass(z, rx, ry, k, -1)
+    else:
+        r = 0.5 * (_cone_pass(z, rx, ry, k, +1) + _cone_pass(z, rx, ry, k, -1))
+    return np.clip(r, z.min(), z.max())
+
+
+# ---------------------------------------------------------------------------
+#  3D-Vorschau (Software-Renderer, nur numpy – keine OpenGL-Abhängigkeit)
+# ---------------------------------------------------------------------------
+
+def _bilinear(img, fi, fj, outside):
+    ny, nx = img.shape
+    ok = (fi >= 0) & (fi <= ny - 1) & (fj >= 0) & (fj <= nx - 1)
+    fi = np.clip(fi, 0, ny - 1.000001)
+    fj = np.clip(fj, 0, nx - 1.000001)
+    i0 = fi.astype(np.int32)
+    j0 = fj.astype(np.int32)
+    ti, tj = fi - i0, fj - j0
+    v = (img[i0, j0] * (1 - ti) * (1 - tj) + img[i0, j0 + 1] * (1 - ti) * tj
+         + img[i0 + 1, j0] * ti * (1 - tj) + img[i0 + 1, j0 + 1] * ti * tj)
+    return np.where(ok, v, outside), ok
+
+
+def render3d(grid, base, W, H, az, el, zoom=1.0, pan=(0.0, 0.0), zscale=1.0, grads=None):
+    """Orthografische 3D-Ansicht des Reliefs inkl. Sockel. Liefert RGB (H,W,3) uint8."""
+    W, H = max(8, int(W)), max(8, int(H))
+    Wd, Hd = grid.width, grid.height
+    zb = -grid.depth - base
+    a, e = math.radians(az), math.radians(max(5.0, min(90.0, el)))
+    Rv = np.array([math.cos(a), -math.sin(a)])        # Bildschirm rechts (in XY)
+    Dv = np.array([math.sin(a), math.cos(a)])         # Blickrichtung (in XY)
+    se, ce = math.sin(e), math.cos(e)
+    cx, cy, cz = Wd / 2, Hd / 2, zb * zscale / 2
+    corners = np.array([[x, y, z] for x in (0, Wd) for y in (0, Hd) for z in (0, zb * zscale)])
+    u = (corners[:, 0] - cx) * Rv[0] + (corners[:, 1] - cy) * Rv[1]
+    v = (corners[:, 0] - cx) * Dv[0] + (corners[:, 1] - cy) * Dv[1]
+    yu = v * se + (corners[:, 2] - cz) * ce
+    s = 0.9 * min(W / max(u.ptp(), 1e-6), H / max(yu.ptp(), 1e-6)) * zoom
+    vmin, vmax = v.min(), v.max()
+    dv = 0.9 / (s * max(se, 0.12))
+    R = int(min(4000, math.ceil((vmax - vmin) / dv) + 1)) + 2
+    dv = (vmax - vmin) / (R - 3)
+    vs = (vmin + (np.arange(R) - 2) * dv)[:, None]     # vorn -> hinten (2 Bodenzeilen davor)
+    us = ((np.arange(W) - W / 2 - pan[0]) / s)[None, :]
+    X = cx + us * Rv[0] + vs * Dv[0]
+    Y = cy + us * Rv[1] + vs * Dv[1]
+    fj = X / grid.rx
+    fi = (grid.ny - 1) - Y / grid.ry
+    Z, inside = _bilinear(grid.z, fi, fj, zb)
+    Z = Z * zscale
+    ytop = H / 2 + pan[1] - s * (vs * se + (Z - cz) * ce)
+    # Sichtbarkeit: Zeilen von vorn nach hinten, laufendes Minimum der Bildschirmhöhe
+    M = np.minimum.accumulate(ytop, axis=0)
+    p = np.ceil(M).astype(np.int64)
+    prev = np.vstack((np.full((1, W), H, np.int64), p[:-1]))
+    valid = (p < prev) & (p < H)
+    p = np.clip(p, 0, H - 1)
+    rows = np.broadcast_to(np.arange(R)[:, None], (R, W))
+    cols = np.broadcast_to(np.arange(W)[None, :], (R, W))
+    marker = np.full((H, W), -1, np.int64)
+    # bei gleicher Pixelzeile gewinnt die vorderste Zeile -> von hinten nach vorn schreiben
+    vr, vc, vp = rows[valid][::-1], cols[valid][::-1], p[valid][::-1]
+    marker[vp, vc] = vr
+    pos = np.where(marker >= 0, np.arange(H)[:, None], -1)
+    last = np.maximum.accumulate(pos, axis=0)
+    has = last >= 0
+    rv = marker[np.where(has, last, 0), np.arange(W)[None, :]]
+    rv = np.where(has, rv, 0)
+    # Schattierung
+    if grads is None:
+        gy, gx = np.gradient(grid.z, grid.ry, grid.rx)
+        grads = (gx, -gy)
+    gxs, _ = _bilinear(grads[0], fi, fj, 0.0)
+    gys, _ = _bilinear(grads[1], fi, fj, 0.0)
+    gxs *= zscale
+    gys *= zscale
+    L = np.array([-0.45 * Rv[0] - 0.55 * Dv[0], -0.45 * Rv[1] - 0.55 * Dv[1], 0.75])
+    L /= np.linalg.norm(L)
+    nrm = np.sqrt(gxs ** 2 + gys ** 2 + 1)
+    lam = np.clip((-gxs * L[0] - gys * L[1] + L[2]) / nrm, 0, 1)
+    shade = 0.22 + 0.78 * lam
+    wall = 0.22 + 0.78 * max(0.0, -(L[0] * Dv[0] + L[1] * Dv[1])) * 0.8
+    cidx = np.arange(W)[None, :]
+    sh = shade[rv, cidx]
+    ins = inside[rv, cidx] & has
+    yy = np.arange(H)[:, None]
+    front_out = ~inside[np.maximum(rv - 1, 0), cidx] | (rv == 0)
+    is_wall = ins & front_out & (yy > ytop[rv, cidx] + 1.0)
+    sh = np.where(is_wall, wall, sh)
+    col = np.array([0.80, 0.82, 0.86])
+    img = sh[..., None] * col
+    bg = np.array([0.18, 0.18, 0.20])
+    img = np.where(ins[..., None], img, bg)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def hillshade(grid):
+    gy, gx = np.gradient(grid.z, grid.ry, grid.rx)
+    dzdx, dzdy = gx, -gy                       # Zeilenindex wächst nach unten
+    az, alt = math.radians(315.0), math.radians(45.0)
+    lx, ly, lz = math.cos(alt) * math.cos(az), -math.cos(alt) * math.sin(az), math.sin(alt)
+    lx, ly = -abs(lx), abs(ly)                 # Licht von oben links
+    norm = np.sqrt(dzdx ** 2 + dzdy ** 2 + 1.0)
+    shade = (-dzdx * lx - dzdy * ly + lz) / norm
+    return np.clip(shade, 0.0, 1.0)
+
+
+# ---------------------------------------------------------------------------
+#  Werkzeugkorrektur (Drop-Cutter auf dem Raster)
+# ---------------------------------------------------------------------------
+
+def tool_kernel(tool, rx, ry, extra=0.0):
+    R = tool["dia"] / 2.0 + extra
+    kx, ky = int(R / rx), int(R / ry)
+    jj, ii = np.meshgrid(np.arange(-kx, kx + 1), np.arange(-ky, ky + 1))
+    d = np.hypot(jj * rx, ii * ry)
+    fp = d <= R + 1e-9
+    if tool["type"] == "ball":
+        drop = R - np.sqrt(np.clip(R * R - d * d, 0.0, None))
+    elif tool["type"] == "vbit":
+        half = math.radians(max(1.0, min(179.0, tool.get("angle", 60.0))) / 2.0)
+        drop = d / math.tan(half)
+    else:
+        drop = np.zeros_like(d)
+    return fp, np.where(fp, drop, 0.0)
+
+
+def compensate(grid, tool, extra=0.0, progress=None):
+    """Höhe der Werkzeugspitze, bei der das Werkzeug das Relief gerade
+    berührt (für jeden Rasterpunkt). extra = Aufmaß."""
+    z = grid.z
+    fp, drop = tool_kernel(tool, grid.rx, grid.ry, extra)
+    if ndi is not None:
+        out = ndi.grey_dilation(z, footprint=fp, structure=-drop,
+                                mode="constant", cval=-1e9)
+    else:
+        ky, kx = fp.shape[0] // 2, fp.shape[1] // 2
+        ny, nx = z.shape
+        zp = np.full((ny + 2 * ky, nx + 2 * kx), -1e9)
+        zp[ky:ky + ny, kx:kx + nx] = z
+        out = np.full_like(z, -1e9)
+        offs = np.argwhere(fp)
+        for n, (a, b) in enumerate(offs):
+            np.maximum(out, zp[a:a + ny, b:b + nx] - drop[a, b], out=out)
+            if progress and n % 50 == 0:
+                progress(n / len(offs), "Werkzeugkorrektur …")
+    return out + extra
+
+
+# ---------------------------------------------------------------------------
+#  Bahnen
+# ---------------------------------------------------------------------------
+
+class Poly:
+    """Zusammenhängender Vorschubzug (G1). pts: (N,3) Weltkoordinaten."""
+    __slots__ = ("pts", "start", "end", "floor", "approach")
+
+    def __init__(self, pts, start, end, floor, approach):
+        self.pts, self.start, self.end = pts, start, end
+        self.floor, self.approach = floor, approach
+
+
+def simplify(pts, tol):
+    """Punktreduktion (Douglas-Peucker, Z-Abweichung entlang der Bahn)."""
+    n = len(pts)
+    if n < 3:
+        return pts
+    d1 = pts[1:] - pts[:-1]
+    cr = np.cross(d1[:-1], d1[1:])
+    dot = np.einsum("ij,ij->i", d1[:-1], d1[1:])
+    bend = (np.linalg.norm(cr, axis=1) > 1e-12) | (dot <= 0)
+    p = pts[np.concatenate(([0], np.nonzero(bend)[0] + 1, [n - 1]))]
+    m = len(p)
+    if m < 3:
+        return p
+    # Bahnparameter = Weglänge in XY; Fehler wird senkrecht (in Z) gemessen,
+    # damit auch an steilen Flanken max. 'tol' Abweichung entsteht.
+    t = np.concatenate(([0.0], np.cumsum(np.hypot(*(p[1:, :2] - p[:-1, :2]).T))))
+    z = p[:, 2]
+    keep = np.zeros(m, bool)
+    keep[0] = keep[-1] = True
+    stack = [(0, m - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b - a < 2:
+            continue
+        dt = t[b] - t[a]
+        tt = t[a + 1:b]
+        if dt < 1e-12:
+            dist = np.abs(z[a + 1:b] - z[a]) + 1.0     # Punkte nie verwerfen
+        else:
+            dist = np.abs(z[a + 1:b] - (z[a] + (z[b] - z[a]) * (tt - t[a]) / dt))
+        k = int(np.argmax(dist))
+        if dist[k] > tol:
+            mid = a + 1 + k
+            keep[mid] = True
+            stack.append((a, mid))
+            stack.append((mid, b))
+    return p[keep]
+
+
+def line_indices(grid, direction, stepover):
+    """Liefert Liste von (I, J)-Indexarrays je Rasterbahn."""
+    lines = []
+    if direction == "x":
+        step = max(1.0, stepover / grid.ry)
+        rows = np.unique(np.append(np.round(np.arange(0, grid.ny - 0.5, step)),
+                                   grid.ny - 1)).astype(int)[::-1]   # von unten (Y=0) nach oben
+        J = np.arange(grid.nx)
+        for i in rows:
+            lines.append((np.full(grid.nx, i), J))
+    else:
+        step = max(1.0, stepover / grid.rx)
+        cols = np.unique(np.append(np.round(np.arange(0, grid.nx - 0.5, step)), grid.nx - 1)).astype(int)
+        I = np.arange(grid.ny)[::-1]               # von unten nach oben
+        for j in cols:
+            lines.append((I, np.full(grid.ny, j)))
+    return lines
+
+
+def runs_of(mask, gap, ext):
+    m = np.concatenate(([0], mask.astype(np.int8), [0]))
+    d = np.diff(m)
+    starts = np.nonzero(d == 1)[0]
+    ends = np.nonzero(d == -1)[0] - 1
+    n = len(mask)
+    merged = []
+    for s, e in zip(starts, ends):
+        s, e = max(0, s - ext), min(n - 1, e + ext)
+        if merged and s - merged[-1][1] <= gap:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return merged
+
+
+def make_poly(grid, I, J, Z, floor, approach, tol):
+    pts = np.column_stack((grid.xw(J), grid.yw(I), Z))
+    pts = simplify(pts, tol)
+    return Poly(pts, (int(I[0]), int(J[0])), (int(I[-1]), int(J[-1])), floor, approach)
+
+
+def link_polys(polys, grid, comp, max_link):
+    """Verbindet benachbarte Züge ohne Rückzug. Die Verbindungshöhe ist das
+    Maximum der korrigierten Fläche im überstrichenen Rechteck -> kollisionsfrei."""
+    if not polys:
+        return []
+    out = [polys[0]]
+    for p in polys[1:]:
+        cur = out[-1]
+        (i1, j1), (i2, j2) = cur.end, p.start
+        dist = math.hypot((i2 - i1) * grid.ry, (j2 - j1) * grid.rx)
+        if max_link > 0 and dist <= max_link:
+            zl = float(comp[min(i1, i2):max(i1, i2) + 1, min(j1, j2):max(j1, j2) + 1].max())
+            zl = max(zl, p.floor, cur.floor, cur.pts[-1, 2], p.pts[0, 2])
+            link = np.array([[cur.pts[-1, 0], cur.pts[-1, 1], zl],
+                             [p.pts[0, 0], p.pts[0, 1], zl]])
+            cur.pts = np.vstack((cur.pts, link, p.pts))
+            cur.end = p.end
+            cur.approach = max(cur.approach, p.approach)
+        else:
+            out.append(p)
+    return out
+
+
+def directions(code):
+    return {"x": ["x"], "y": ["y"], "xy": ["x", "y"]}[code]
+
+
+def finishing_paths(grid, s, m, progress):
+    tool = {"type": s["f_tool"], "dia": s["f_dia"], "angle": s["f_angle"]}
+    progress(0.0, "Schlichten: Werkzeugkorrektur …")
+    comp = compensate(grid, tool, 0.0, lambda f, t: progress(0.4 * f, t))
+    result = []
+    dirs = directions(s["f_dir"])
+    for dn, d in enumerate(dirs):
+        lines = line_indices(grid, d, s["f_stepover"])
+        polys = []
+        for k, (I, J) in enumerate(lines):
+            if s["f_zigzag"] and k % 2 == 1:
+                I, J = I[::-1], J[::-1]
+            Z = comp[I, J]
+            polys.append(make_poly(grid, I, J, Z, -1e9,
+                                   float(Z[0]) + m["clearance"], m["tol"]))
+            if k % 20 == 0:
+                progress(0.4 + 0.6 * (dn + k / len(lines)) / len(dirs),
+                         "Schlichten: Bahnen …")
+        result.extend(link_polys(polys, grid, comp,
+                                 3.0 * s["f_stepover"] + 1e-6 if s["f_zigzag"] else 0))
+    return result
+
+
+def roughing_paths(grid, s, m, progress):
+    tool = {"type": s["r_tool"], "dia": s["r_dia"], "angle": 90.0}
+    progress(0.0, "Schruppen: Werkzeugkorrektur …")
+    comp = compensate(grid, tool, max(0.0, s["r_allow"]), lambda f, t: progress(0.3 * f, t))
+    zbot = float(comp.min())
+    levels = []
+    k = 1
+    while zbot < -1e-6:
+        lv = -k * s["r_stepdown"]
+        if lv <= zbot:
+            levels.append(zbot)
+            break
+        levels.append(lv)
+        k += 1
+    D = s["r_dia"]
+    res = min(grid.rx, grid.ry)
+    gap_px = int(D / res)
+    ext_px = int(0.5 * D / res) + 1
+    result = []
+    prev = 0.0
+    dirs = directions(s["r_dir"])
+    total = max(1, len(levels) * len(dirs))
+    step = 0
+    for level in levels:
+        for d in dirs:
+            lines = line_indices(grid, d, s["r_stepover"])
+            polys = []
+            flip = False
+            for I, J in lines:
+                c = comp[I, J]
+                t = np.maximum(c, level)
+                mask = t < prev - 1e-4
+                if not mask.any():
+                    continue
+                segs = runs_of(mask, gap_px, ext_px)
+                rev = s["r_zigzag"] and flip
+                if rev:
+                    segs = segs[::-1]
+                for a, b in segs:
+                    Ii, Jj, Zz = I[a:b + 1], J[a:b + 1], t[a:b + 1]
+                    if rev:
+                        Ii, Jj, Zz = Ii[::-1], Jj[::-1], Zz[::-1]
+                    appr = max(prev, float(Zz[0])) + m["clearance"]
+                    polys.append(make_poly(grid, Ii, Jj, Zz, level, appr, m["tol"]))
+                if s["r_zigzag"]:
+                    flip = not flip
+            result.extend(link_polys(polys, grid, comp,
+                                     2.0 * D if s["r_zigzag"] else 0))
+            step += 1
+            progress(0.3 + 0.7 * step / total,
+                     "Schruppen: Ebene %.2f mm …" % level)
+        prev = level
+    return result
+
+
+# ---------------------------------------------------------------------------
+#  Ausgabe
+# ---------------------------------------------------------------------------
+
+def fmt(v):
+    s = "%.4f" % v
+    s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("-0", "") else s
+
+
+_ASCII = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe",
+                        "Ü": "Ue", "ß": "ss", "–": "-", "°": "Grad", "×": "x"})
+
+
+def to_ascii(text):
+    return text.translate(_ASCII).encode("ascii", "replace").decode("ascii")
+
+
+def tool_desc(kind, dia, angle=None):
+    names = {"flat": "Schaftfräser", "ball": "Kugelfräser", "vbit": "V-Fräser"}
+    d = "%s D%s" % (names.get(kind, kind), fmt(dia))
+    if kind == "vbit" and angle:
+        d += " %s°" % fmt(angle)
+    return d
+
+
+def estimate_minutes(op, m, safe):
+    feed_len = plunge_len = rapid_len = 0.0
+    last = None
+    for p in op["polys"]:
+        pts = p.pts
+        if last is not None:
+            rapid_len += abs(safe - last[2]) + math.hypot(*(pts[0, :2] - last[:2]))
+        rapid_len += safe - min(p.approach, safe)
+        plunge_len += max(0.0, min(p.approach, safe) - pts[0, 2])
+        feed_len += float(np.linalg.norm(np.diff(pts, axis=0), axis=1).sum())
+        last = pts[-1]
+    return (feed_len / op["feed"] + plunge_len / op["plunge"]
+            + rapid_len / max(1.0, m["rapid"]))
+
+
+def write_gcode(path, ops, s, m, grid, src_name):
+    zoff = (s["depth"] + s["base"]) if s["zzero"] == "bottom" else 0.0
+    safe = m["safe_z"]
+    L = []
+    w = L.append
+    w("(%s – Relief aus %s)" % (APP_NAME, os.path.basename(src_name or "?")))
+    w("(Erzeugt: %s)" % time.strftime("%Y-%m-%d %H:%M"))
+    w("(Reliefgröße: X %s x Y %s mm, Tiefe %s mm)" % (fmt(grid.width), fmt(grid.height), fmt(s["depth"])))
+    w("(Nullpunkt XY: %s)" % ("Bildmitte" if s["origin"] == "center" else "unten links"))
+    w("(Nullpunkt Z: %s)" % ("Werkstückunterseite, Oberfläche = Z%s" % fmt(zoff)
+                             if s["zzero"] == "bottom" else "Werkstückoberfläche"))
+    w("(Bereich X %s .. %s  Y %s .. %s)" % (fmt(-grid.ox), fmt(grid.width - grid.ox),
+                                         fmt(-grid.oy), fmt(grid.height - grid.oy)))
+    total = 0.0
+    for op in ops:
+        t = estimate_minutes(op, m, safe)
+        total += t
+        w("(%s: T%d %s, %d Züge, ca. %d min)" % (op["name"], op["tool_no"], op["tool"],
+                                                 len(op["polys"]), round(t)))
+    w("(Geschätzte Gesamtzeit: ca. %d min)" % round(total))
+    w("G21 (mm)")
+    w("G90 G94 G17 G40 G49 G80")
+    w("G64 P%s" % fmt(m["g64"]))
+    w("G0 Z%s" % fmt(safe + zoff))
+    for op in ops:
+        w("")
+        w("(===== %s: %s =====)" % (op["name"], op["tool"]))
+        w("M5")
+        w("T%d M6" % op["tool_no"])
+        if m["g43"]:
+            w("G43 H%d" % op["tool_no"])
+        w("G0 Z%s" % fmt(safe + zoff))
+        w("S%d M3" % op["rpm"])
+        if m["coolant"]:
+            w("M8")
+        if m["dwell"] > 0:
+            w("G4 P%s" % fmt(m["dwell"]))
+        for p in op["polys"]:
+            pts = p.pts
+            x0, y0, z0 = pts[0]
+            w("G0 X%s Y%s" % (fmt(x0), fmt(y0)))
+            appr = min(p.approach, safe)
+            if appr < safe - 1e-6:
+                w("G0 Z%s" % fmt(appr + zoff))
+            w("G1 Z%s F%s" % (fmt(z0 + zoff), fmt(op["plunge"])))
+            lx, ly, lz = fmt(x0), fmt(y0), fmt(z0 + zoff)
+            first = True
+            for x, y, z in pts[1:]:
+                sx, sy, sz = fmt(x), fmt(y), fmt(z + zoff)
+                parts = []
+                if sx != lx:
+                    parts.append("X" + sx)
+                if sy != ly:
+                    parts.append("Y" + sy)
+                if sz != lz:
+                    parts.append("Z" + sz)
+                if not parts:
+                    continue
+                if first:
+                    parts.append("F%s" % fmt(op["feed"]))
+                    first = False
+                w("G1 " + " ".join(parts))
+                lx, ly, lz = sx, sy, sz
+            w("G0 Z%s" % fmt(safe + zoff))
+    w("")
+    w("M5")
+    if m["coolant"]:
+        w("M9")
+    w("G0 Z%s" % fmt(safe + zoff))
+    if m["home_end"]:
+        w("G0 X0 Y0")
+    w("M2")
+    with open(path, "w", encoding="ascii", errors="replace") as f:
+        f.write(to_ascii("\n".join(L)) + "\n")
+    return total
+
+
+def write_stl(path, grid, base, step=1):
+    """Geschlossener (wasserdichter) Körper: Relief + Seiten + Boden."""
+    step = max(1, int(step))
+    rows = np.unique(np.append(np.arange(0, grid.ny, step), grid.ny - 1))
+    cols = np.unique(np.append(np.arange(0, grid.nx, step), grid.nx - 1))
+    zt = grid.z[np.ix_(rows, cols)] + grid.depth + base
+    X, Y = np.meshgrid(grid.xw(cols), grid.yw(rows))
+    V = np.dstack((X, Y, zt))
+    a, b = V[:-1, :-1], V[1:, :-1]
+    c, d = V[:-1, 1:], V[1:, 1:]
+    tris = [np.stack((a, b, c), axis=-2).reshape(-1, 3, 3),
+            np.stack((c, b, d), axis=-2).reshape(-1, 3, 3)]
+    # Randschleife gegen den Uhrzeigersinn (von oben gesehen)
+    loop = np.concatenate((V[-1, :, :], V[::-1, -1, :][1:], V[0, ::-1, :][1:],
+                           V[:, 0, :][1:]))
+    P, Q = loop[:-1], loop[1:]
+    Pb, Qb = P.copy(), Q.copy()
+    Pb[:, 2] = 0.0
+    Qb[:, 2] = 0.0
+    tris.append(np.stack((Pb, Qb, Q), axis=1))
+    tris.append(np.stack((Pb, Q, P), axis=1))
+    C = np.array([X.mean(), Y.mean(), 0.0])
+    Cb = np.broadcast_to(C, Pb.shape)
+    tris.append(np.stack((Cb, Qb, Pb), axis=1))
+    T = np.concatenate(tris).astype(np.float32)
+    n = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
+    ln = np.linalg.norm(n, axis=1, keepdims=True)
+    n = np.where(ln > 0, n / np.where(ln > 0, ln, 1), 0)
+    dt = np.dtype([("n", "<f4", (3,)), ("v", "<f4", (3, 3)), ("a", "<u2")])
+    data = np.zeros(len(T), dtype=dt)
+    data["n"] = n
+    data["v"] = T
+    with open(path, "wb") as f:
+        hdr = ("%s relief %sx%s mm" % (APP_NAME, fmt(grid.width), fmt(grid.height))).encode()
+        f.write(hdr[:80].ljust(80, b" "))
+        f.write(np.uint32(len(T)).tobytes())
+        f.write(data.tobytes())
+    return len(T)
+
+
+# ---------------------------------------------------------------------------
+#  Einstellungen
+# ---------------------------------------------------------------------------
+# (key, label, typ, default, min, max, step, digits)  typ: num|int|bool|combo
+TOOLS_R = [("flat", "Schaftfräser"), ("ball", "Kugelfräser")]
+TOOLS_F = [("ball", "Kugelfräser"), ("flat", "Schaftfräser"), ("vbit", "V-Fräser (Gravierstichel)")]
+DIRS = [("x", "X-Richtung"), ("y", "Y-Richtung"), ("xy", "Kreuzweise (X + Y)")]
+
+PAGES = [
+    ("Relief", [
+        ("_h", "Größe / Skalierung"),
+        ("width", "Breite X [mm]", "num", 100.0, 1, 5000, 1, 2),
+        ("height", "Höhe Y [mm]", "num", 100.0, 1, 5000, 1, 2),
+        ("lock", "Seitenverhältnis beibehalten", "bool", True),
+        ("scale", "Skalierung [%] (bezogen auf 0,1 mm/Pixel)", "action"),
+        ("res", "Rasterauflösung [mm]", "num", 0.2, 0.01, 5, 0.05, 3),
+        ("_h", "Höhe"),
+        ("depth", "Relieftiefe [mm]", "num", 5.0, 0.1, 200, 0.5, 2),
+        ("base", "Sockeldicke [mm] (STL / Z-Null unten)", "num", 3.0, 0, 200, 0.5, 2),
+        ("invert", "Invertieren (dunkel = hoch)", "bool", False),
+        ("normalize", "Kontrast normalisieren", "bool", True),
+        ("gamma", "Gamma", "num", 1.0, 0.1, 5, 0.1, 2),
+        ("_h", "Glättung (gegen Spitzen)"),
+        ("median", "Entrauschen (Median) [mm]", "num", 0.0, 0, 10, 0.1, 2),
+        ("blur", "Weichzeichnen (Gauß) [mm]", "num", 0.0, 0, 20, 0.1, 2),
+        ("slope", "Max. Flankenwinkel [°] (0 = aus)", "num", 0.0, 0, 89, 5, 0),
+        ("slope_mode", "Flankenbegrenzung", "combo", "mid",
+         [("mid", "Mittig (Kontur bleibt)"), ("cut", "Spitzen abtragen"),
+          ("add", "Material ergänzen")]),
+        ("mirror", "Horizontal spiegeln", "bool", False),
+        ("_h", "Nullpunkt"),
+        ("origin", "Nullpunkt XY", "combo", "ll", [("ll", "Unten links"), ("center", "Mitte")]),
+        ("zzero", "Nullpunkt Z", "combo", "top", [("top", "Werkstückoberfläche"),
+                                                  ("bottom", "Werkstückunterseite")]),
+        ("_h", "STL"),
+        ("stl_step", "STL-Ausdünnung (jeder n-te Punkt)", "int", 1, 1, 50, 1, 0),
+    ]),
+    ("Schruppen", [
+        ("r_enable", "Schruppen aktiv", "bool", True),
+        ("_h", "Werkzeug"),
+        ("r_tool", "Werkzeugtyp", "combo", "flat", TOOLS_R),
+        ("r_dia", "Durchmesser [mm]", "num", 6.0, 0.1, 50, 0.5, 2),
+        ("r_toolno", "Werkzeugnummer T", "int", 1, 1, 999, 1, 0),
+        ("_h", "Strategie"),
+        ("r_dir", "Richtung", "combo", "x", DIRS),
+        ("r_zigzag", "Zickzack (gleich- und gegenlauf)", "bool", True),
+        ("r_stepdown", "Zustellung Z [mm]", "num", 1.5, 0.05, 50, 0.1, 2),
+        ("r_stepover", "Bahnabstand [mm]", "num", 2.5, 0.05, 50, 0.1, 2),
+        ("r_allow", "Aufmaß [mm]", "num", 0.4, 0, 10, 0.05, 2),
+        ("_h", "Technologie"),
+        ("r_rpm", "Drehzahl [1/min]", "int", 18000, 0, 100000, 500, 0),
+        ("r_feed", "Vorschub [mm/min]", "num", 1200, 1, 50000, 50, 0),
+        ("r_plunge", "Eintauchvorschub [mm/min]", "num", 300, 1, 50000, 50, 0),
+    ]),
+    ("Schlichten", [
+        ("f_enable", "Schlichten aktiv", "bool", True),
+        ("_h", "Werkzeug"),
+        ("f_tool", "Werkzeugtyp", "combo", "ball", TOOLS_F),
+        ("f_dia", "Durchmesser [mm]", "num", 3.0, 0.1, 50, 0.5, 2),
+        ("f_angle", "Spitzenwinkel V-Fräser [°]", "num", 60.0, 5, 170, 5, 1),
+        ("f_toolno", "Werkzeugnummer T", "int", 2, 1, 999, 1, 0),
+        ("_h", "Strategie"),
+        ("f_dir", "Richtung", "combo", "xy", DIRS),
+        ("f_zigzag", "Zickzack (gleich- und gegenlauf)", "bool", True),
+        ("f_stepover", "Bahnabstand [mm]", "num", 0.3, 0.01, 20, 0.05, 3),
+        ("_h", "Technologie"),
+        ("f_rpm", "Drehzahl [1/min]", "int", 20000, 0, 100000, 500, 0),
+        ("f_feed", "Vorschub [mm/min]", "num", 1500, 1, 50000, 50, 0),
+        ("f_plunge", "Eintauchvorschub [mm/min]", "num", 400, 1, 50000, 50, 0),
+    ]),
+    ("Maschine", [
+        ("_h", "Bewegungen"),
+        ("safe_z", "Sicherheitshöhe über Oberfläche [mm]", "num", 5.0, 0.5, 200, 0.5, 2),
+        ("clearance", "Anfahrabstand vor Eintauchen [mm]", "num", 1.0, 0.1, 50, 0.1, 2),
+        ("rapid", "Eilgang für Zeitschätzung [mm/min]", "num", 3000, 100, 50000, 100, 0),
+        ("_h", "Genauigkeit"),
+        ("tol", "Toleranz Punktreduktion [mm]", "num", 0.01, 0.0, 1, 0.005, 3),
+        ("g64", "Bahnsteuerung G64 P [mm]", "num", 0.02, 0.0, 1, 0.005, 3),
+        ("_h", "LinuxCNC"),
+        ("g43", "Werkzeuglängenkorrektur G43 Hn", "bool", True),
+        ("coolant", "Kühlung M8/M9", "bool", False),
+        ("dwell", "Wartezeit Spindelhochlauf [s]", "num", 2.0, 0, 30, 0.5, 1),
+        ("home_end", "Am Ende auf X0 Y0 fahren", "bool", True),
+    ]),
+]
+
+RELIEF_KEYS = {"width", "height", "res", "depth", "invert", "normalize", "gamma",
+               "blur", "mirror", "origin", "median", "slope", "slope_mode"}
+MACHINE_KEYS = ("safe_z", "clearance", "tol", "rapid", "g64", "g43",
+                "coolant", "dwell", "home_end")
+
+
+def defaults():
+    d = {}
+    for _, items in PAGES:
+        for it in items:
+            if it[0] != "_h" and it[2] != "action":
+                d[it[0]] = it[3]
+    return d
+
+
+# ---------------------------------------------------------------------------
+#  GUI
+# ---------------------------------------------------------------------------
+
+class ReliefApp(Gtk.Window):
+
+    def __init__(self, initial=None):
+        super().__init__(title=APP_NAME)
+        self.set_default_size(1250, 820)
+        self.connect("delete-event", self.on_quit)
+
+        self.gray = None
+        self.src_path = None
+        self.grid = None
+        self.grid_version = 0
+        self.shade = None
+        self.grads = None
+        self.cam = dict(az=-25.0, el=40.0, zoom=1.0, pan=[0.0, 0.0])
+        self.drag = None
+        self.r3d_cache = (None, None)
+        self.pix_cache = {}
+        self.paths = {}          # "rough"/"finish" -> (key, op)
+        self.widgets = {}
+        self.busy = False
+        self.cancel = False
+        self._suspend = False
+        self._rebuild_id = None
+
+        self.settings = defaults()
+        self.settings.update(self.load_config())
+
+        hb = Gtk.HeaderBar(show_close_button=True, title=APP_NAME)
+        self.set_titlebar(hb)
+        b_open = Gtk.Button(label="Bild öffnen …")
+        b_open.connect("clicked", self.on_open)
+        hb.pack_start(b_open)
+        self.b_calc = Gtk.Button(label="Werkzeugwege berechnen")
+        self.b_calc.connect("clicked", self.on_calc)
+        hb.pack_start(self.b_calc)
+
+        exp = Gtk.MenuButton(label="Exportieren ▾")
+        menu = Gtk.Menu()
+        for lbl, kind in (("STL-Datei …", "stl"),
+                          ("G-Code Schruppen …", "rough"),
+                          ("G-Code Schlichten …", "finish"),
+                          ("G-Code komplett (mit Werkzeugwechsel) …", "both")):
+            mi = Gtk.MenuItem(label=lbl)
+            mi.connect("activate", self.on_export, kind)
+            menu.append(mi)
+        menu.show_all()
+        exp.set_popup(menu)
+        hb.pack_end(exp)
+        self.exp_button = exp
+
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.pack_start(paned, True, True, 0)
+        self.add(root)
+
+        nb = Gtk.Notebook()
+        nb.set_size_request(380, -1)
+        for title, items in PAGES:
+            nb.append_page(self.build_page(items), Gtk.Label(label=title))
+        paned.pack1(nb, False, False)
+
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        bar = Gtk.Box(spacing=8, margin=4)
+        bar.pack_start(Gtk.Label(label="Ansicht:"), False, False, 0)
+        self.view_combo = Gtk.ComboBoxText()
+        for vid, lbl in (("3d", "3D-Ansicht"), ("shade", "Schattiert (2D)"),
+                         ("height", "Höhenbild"), ("orig", "Originalbild")):
+            self.view_combo.append(vid, lbl)
+        self.view_combo.set_active_id("3d")
+        self.view_combo.connect("changed", self.on_view_changed)
+        bar.pack_start(self.view_combo, False, False, 0)
+        self.zscale_box = Gtk.Box(spacing=4)
+        self.zscale_box.pack_start(Gtk.Label(label="Z-Überhöhung"), False, False, 0)
+        self.zscale = Gtk.SpinButton.new_with_range(0.5, 20, 0.5)
+        self.zscale.set_digits(1)
+        self.zscale.set_value(1.0)
+        self.zscale.set_tooltip_text("Nur für die 3D-Ansicht – STL und G-Code bleiben maßstäblich")
+        self.zscale.connect("value-changed", lambda *_: self.area.queue_draw())
+        self.zscale_box.pack_start(self.zscale, False, False, 0)
+        bar.pack_start(self.zscale_box, False, False, 0)
+        self.chk_rough = Gtk.CheckButton(label="Schruppbahnen")
+        self.chk_finish = Gtk.CheckButton(label="Schlichtbahnen")
+        self.chk_rapid = Gtk.CheckButton(label="Eilgänge")
+        for c in (self.chk_rough, self.chk_finish, self.chk_rapid):
+            c.set_active(c is not self.chk_rapid)
+            c.connect("toggled", lambda *_: self.area.queue_draw())
+            bar.pack_start(c, False, False, 0)
+        right.pack_start(bar, False, False, 0)
+
+        self.area = Gtk.DrawingArea()
+        self.area.set_size_request(400, 400)
+        self.area.add_events(Gdk.EventMask.POINTER_MOTION_MASK |
+                             Gdk.EventMask.BUTTON_PRESS_MASK |
+                             Gdk.EventMask.BUTTON_RELEASE_MASK |
+                             Gdk.EventMask.SCROLL_MASK |
+                             Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        self.area.connect("draw", self.on_draw)
+        self.area.connect("motion-notify-event", self.on_motion)
+        self.area.connect("button-press-event", self.on_press)
+        self.area.connect("button-release-event", self.on_release)
+        self.area.connect("scroll-event", self.on_scroll)
+        right.pack_start(self.area, True, True, 0)
+        paned.pack2(right, True, False)
+
+        sb = Gtk.Box(spacing=8, margin=4)
+        self.status = Gtk.Label(label="Bitte ein Bild öffnen.", xalign=0)
+        self.status.set_ellipsize(3)
+        sb.pack_start(self.status, True, True, 0)
+        self.coord = Gtk.Label(label="")
+        sb.pack_start(self.coord, False, False, 0)
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_size_request(200, -1)
+        self.progress.set_valign(Gtk.Align.CENTER)
+        sb.pack_start(self.progress, False, False, 0)
+        self.b_cancel = Gtk.Button(label="Abbrechen")
+        self.b_cancel.set_sensitive(False)
+        self.b_cancel.connect("clicked", self.on_cancel)
+        sb.pack_start(self.b_cancel, False, False, 0)
+        root.pack_start(sb, False, False, 0)
+
+        self.update_sensitivity()
+        self.show_all()
+        if initial:
+            self.open_image(initial)
+
+    # ---------- Einstellungsseiten ----------
+    def build_page(self, items):
+        grid = Gtk.Grid(column_spacing=10, row_spacing=6, margin=10)
+        row = 0
+        for it in items:
+            key = it[0]
+            if key == "_h":
+                lbl = Gtk.Label(xalign=0)
+                lbl.set_markup("<b>%s</b>" % GLib.markup_escape_text(it[1]))
+                lbl.set_margin_top(6 if row else 0)
+                grid.attach(lbl, 0, row, 2, 1)
+                row += 1
+                continue
+            label, typ = it[1], it[2]
+            if typ == "bool":
+                w = Gtk.CheckButton(label=label)
+                w.set_active(bool(self.settings[key]))
+                w.connect("toggled", self.on_setting, key)
+                grid.attach(w, 0, row, 2, 1)
+            elif typ == "action":
+                box = Gtk.Box(spacing=4)
+                sp = Gtk.SpinButton.new_with_range(1, 10000, 5)
+                sp.set_value(100)
+                sp.set_digits(1)
+                btn = Gtk.Button(label="Anwenden")
+                btn.connect("clicked", self.on_scale, sp)
+                box.pack_start(sp, True, True, 0)
+                box.pack_start(btn, False, False, 0)
+                grid.attach(Gtk.Label(label="Skalierung [%]", xalign=0), 0, row, 1, 1)
+                grid.attach(box, 1, row, 1, 1)
+                self.scale_spin = sp
+                w = None
+            elif typ == "combo":
+                w = Gtk.ComboBoxText()
+                for cid, clbl in it[4]:
+                    w.append(cid, clbl)
+                w.set_active_id(str(self.settings[key]))
+                if w.get_active_id() is None:
+                    w.set_active(0)
+                w.connect("changed", self.on_setting, key)
+                grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
+                grid.attach(w, 1, row, 1, 1)
+            else:
+                lo, hi, step, digits = it[4], it[5], it[6], it[7]
+                w = Gtk.SpinButton.new_with_range(lo, hi, step)
+                w.set_digits(digits)
+                w.set_value(float(self.settings[key]))
+                w.set_hexpand(True)
+                w.connect("value-changed", self.on_setting, key)
+                grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
+                grid.attach(w, 1, row, 1, 1)
+            if w is not None:
+                self.widgets[key] = (w, typ)
+            row += 1
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.add(grid)
+        return sw
+
+    def read_widget(self, key):
+        w, typ = self.widgets[key]
+        if typ == "bool":
+            return w.get_active()
+        if typ == "combo":
+            return w.get_active_id()
+        if typ == "int":
+            return int(w.get_value())
+        return float(w.get_value())
+
+    def set_widget(self, key, value):
+        w, typ = self.widgets[key]
+        self._suspend = True
+        try:
+            if typ == "bool":
+                w.set_active(bool(value))
+            elif typ == "combo":
+                w.set_active_id(str(value))
+            else:
+                w.set_value(value)
+        finally:
+            self._suspend = False
+        self.settings[key] = self.read_widget(key)
+
+    def aspect(self):
+        if self.gray is None:
+            return None
+        w, h = self.gray.size
+        return h / w
+
+    def on_setting(self, widget, key):
+        if self._suspend:
+            return
+        self.settings[key] = self.read_widget(key)
+        asp = self.aspect()
+        if self.settings["lock"] and asp:
+            if key == "width":
+                self.set_widget("height", round(self.settings["width"] * asp, 2))
+            elif key == "height":
+                self.set_widget("width", round(self.settings["height"] / asp, 2))
+            elif key == "lock":
+                self.set_widget("height", round(self.settings["width"] * asp, 2))
+        self.update_sensitivity()
+        if key in RELIEF_KEYS or key == "lock":
+            self.schedule_rebuild()
+        else:
+            self.area.queue_draw()
+
+    def on_scale(self, _btn, spin):
+        if self.gray is None:
+            return
+        f = spin.get_value() / 100.0
+        w, h = self.gray.size
+        self.set_widget("width", round(w * 0.1 * f, 2))
+        self.set_widget("height", round(h * 0.1 * f, 2))
+        self.schedule_rebuild()
+
+    def update_sensitivity(self):
+        s = self.settings
+        for k in self.widgets:
+            if k.startswith("r_") and k != "r_enable":
+                self.widgets[k][0].set_sensitive(s["r_enable"])
+            if k.startswith("f_") and k != "f_enable":
+                self.widgets[k][0].set_sensitive(s["f_enable"])
+        if "f_angle" in self.widgets:
+            self.widgets["f_angle"][0].set_sensitive(s["f_enable"] and s["f_tool"] == "vbit")
+        has = self.grid is not None
+        self.b_calc.set_sensitive(has and not self.busy)
+        self.exp_button.set_sensitive(has and not self.busy)
+
+    # ---------- Bild laden / Höhenkarte ----------
+    def on_open(self, _b):
+        dlg = Gtk.FileChooserDialog(title="Bild öffnen", parent=self,
+                                    action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons("_Abbrechen", Gtk.ResponseType.CANCEL,
+                        "_Öffnen", Gtk.ResponseType.ACCEPT)
+        flt = Gtk.FileFilter()
+        flt.set_name("Bilder")
+        for ext in ("png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp",
+                    "pgm", "ppm", "pnm"):
+            flt.add_pattern("*." + ext)
+            flt.add_pattern("*." + ext.upper())
+        dlg.add_filter(flt)
+        fa = Gtk.FileFilter()
+        fa.set_name("Alle Dateien")
+        fa.add_pattern("*")
+        dlg.add_filter(fa)
+        if self.src_path:
+            dlg.set_current_folder(os.path.dirname(os.path.abspath(self.src_path)))
+        if dlg.run() == Gtk.ResponseType.ACCEPT:
+            path = dlg.get_filename()
+            dlg.destroy()
+            self.open_image(path)
+        else:
+            dlg.destroy()
+
+    def open_image(self, path):
+        try:
+            self.gray = load_gray(path)
+        except Exception as e:
+            self.error("Bild konnte nicht geladen werden:\n%s" % e)
+            return
+        self.src_path = path
+        self.pix_cache.pop("orig", None)
+        self.get_titlebar().set_subtitle(os.path.basename(path))
+        if self.settings["lock"]:
+            self.set_widget("height", round(self.settings["width"] * self.aspect(), 2))
+        self.rebuild()
+
+    def schedule_rebuild(self):
+        if self.gray is None:
+            return
+        if self._rebuild_id:
+            GLib.source_remove(self._rebuild_id)
+        self._rebuild_id = GLib.timeout_add(300, self._rebuild_timeout)
+
+    def _rebuild_timeout(self):
+        self._rebuild_id = None
+        self.rebuild()
+        return False
+
+    def rebuild(self):
+        if self._rebuild_id:
+            GLib.source_remove(self._rebuild_id)
+            self._rebuild_id = None
+        if self.gray is None:
+            return False
+        s = self.settings
+        n = (s["width"] / s["res"] + 1) * (s["height"] / s["res"] + 1)
+        if n > 25e6:
+            self.set_status("Raster zu groß (%.0f Mio. Punkte) – bitte Auflösung vergröbern." % (n / 1e6))
+            return False
+        self.grid = build_heightmap(self.gray, s)
+        self.grid_version += 1
+        self.shade = hillshade(self.grid)
+        gy, gx = np.gradient(self.grid.z, self.grid.ry, self.grid.rx)
+        self.grads = (gx, -gy)
+        self.pix_cache = {k: v for k, v in self.pix_cache.items() if k == "orig"}
+        self.paths.clear()
+        g = self.grid
+        self.set_status("Relief %s × %s × %s mm, Raster %d × %d Punkte (%.3f mm)%s"
+                        % (fmt(g.width), fmt(g.height), fmt(s["depth"]), g.nx, g.ny,
+                           g.rx, "" if ndi else "  –  Hinweis: scipy nicht installiert, Berechnung langsamer"))
+        self.update_sensitivity()
+        self.area.queue_draw()
+        return False
+
+    # ---------- Darstellung ----------
+    def display_pixbuf(self, mode):
+        if mode in self.pix_cache:
+            return self.pix_cache[mode]
+        if mode == "orig":
+            src = self.gray.transpose(Image.FLIP_LEFT_RIGHT) if self.settings["mirror"] else self.gray
+            w, h = src.size
+            f = min(1.0, 1600.0 / max(w, h))
+            src = src.resize((max(1, int(w * f)), max(1, int(h * f))), Image.BILINEAR)
+            a = (np.asarray(src, dtype=np.float32) * 255).clip(0, 255).astype(np.uint8)
+            rgb = np.dstack((a, a, a))
+        else:
+            g = self.grid
+            if mode == "height":
+                v = (g.z + g.depth) / g.depth
+                rgb = (np.dstack((v, v, v)) * 255)
+            else:
+                v = self.shade
+                rgb = np.dstack((v * 255, v * 235, v * 205))
+            rgb = rgb.clip(0, 255).astype(np.uint8)
+            stp = max(1, int(math.ceil(max(g.nx, g.ny) / 1600.0)))
+            rgb = rgb[::stp, ::stp]
+        rgb = np.ascontiguousarray(rgb)
+        h, w = rgb.shape[:2]
+        pb = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(rgb.tobytes()),
+                                             GdkPixbuf.Colorspace.RGB, False, 8, w, h, w * 3)
+        self.pix_cache[mode] = pb
+        return pb
+
+    def view_transform(self):
+        a = self.area.get_allocation()
+        g = self.grid
+        m = 20
+        s = min((a.width - 2 * m) / g.width, (a.height - 2 * m) / g.height)
+        s = max(s, 1e-6)
+        ox = (a.width - g.width * s) / 2
+        oy = (a.height - g.height * s) / 2
+        return s, ox, oy
+
+    def on_draw(self, widget, cr):
+        a = widget.get_allocation()
+        cr.set_source_rgb(0.18, 0.18, 0.2)
+        cr.paint()
+        if self.grid is None:
+            cr.set_source_rgb(0.8, 0.8, 0.8)
+            cr.select_font_face("Sans", 0, 0)
+            cr.set_font_size(18)
+            t = "Bild öffnen …"
+            ext = cr.text_extents(t)
+            cr.move_to((a.width - ext.width) / 2, a.height / 2)
+            cr.show_text(t)
+            return
+        if self.view_combo.get_active_id() == "3d":
+            self.draw_3d(cr, a)
+            return
+        g = self.grid
+        s, ox, oy = self.view_transform()
+        pb = self.display_pixbuf(self.view_combo.get_active_id() or "shade")
+        cr.save()
+        cr.translate(ox, oy)
+        cr.scale(g.width * s / pb.get_width(), g.height * s / pb.get_height())
+        Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+        cr.get_source().set_filter(cairo.FILTER_GOOD)
+        cr.paint()
+        cr.restore()
+
+        def W(x, y):        # Welt -> Bildschirm
+            return ox + (x + g.ox) * s, oy + (g.height - (y + g.oy)) * s
+
+        for key, chk, col in (("rough", self.chk_rough, (1.0, 0.5, 0.1)),
+                              ("finish", self.chk_finish, (0.2, 0.6, 1.0))):
+            if key not in self.paths or not chk.get_active():
+                continue
+            polys = self.paths[key][1]["polys"]
+            cr.set_line_width(0.8)
+            cr.set_source_rgba(col[0], col[1], col[2], 0.85)
+            for p in polys:
+                pts = p.pts
+                x, y = W(pts[0, 0], pts[0, 1])
+                cr.move_to(x, y)
+                for px, py in pts[1:, :2]:
+                    x, y = W(px, py)
+                    cr.line_to(x, y)
+                cr.stroke()
+            if self.chk_rapid.get_active():
+                cr.set_source_rgba(1, 0.2, 0.2, 0.7)
+                cr.set_dash([4, 3])
+                for p0, p1 in zip(polys[:-1], polys[1:]):
+                    cr.move_to(*W(*p0.pts[-1, :2]))
+                    cr.line_to(*W(*p1.pts[0, :2]))
+                cr.stroke()
+                cr.set_dash([])
+        # Nullpunkt
+        x0, y0 = W(0, 0)
+        L = 30
+        cr.set_line_width(2)
+        cr.set_source_rgb(0.9, 0.1, 0.1)
+        cr.move_to(x0, y0)
+        cr.line_to(x0 + L, y0)
+        cr.stroke()
+        cr.set_source_rgb(0.1, 0.8, 0.1)
+        cr.move_to(x0, y0)
+        cr.line_to(x0, y0 - L)
+        cr.stroke()
+        cr.set_source_rgb(1, 1, 1)
+        cr.arc(x0, y0, 3, 0, 2 * math.pi)
+        cr.fill()
+        cr.set_font_size(11)
+        cr.move_to(x0 + L + 3, y0 + 4)
+        cr.show_text("X")
+        cr.move_to(x0 - 4, y0 - L - 4)
+        cr.show_text("Y")
+
+    # ---------- 3D-Ansicht ----------
+    def is3d(self):
+        return self.view_combo.get_active_id() == "3d"
+
+    def on_view_changed(self, *_):
+        self.zscale_box.set_visible(self.is3d())
+        self.coord.set_text("")
+        self.area.queue_draw()
+
+    def draw_3d(self, cr, a):
+        c = self.cam
+        f = 2 if self.drag else 1                    # beim Drehen gröber = flüssiger
+        W, H = a.width // f, a.height // f
+        key = (self.grid_version, self.settings["base"], W, H, c["az"], c["el"], c["zoom"],
+               tuple(c["pan"]), self.zscale.get_value())
+        if self.r3d_cache[0] != key:
+            img = render3d(self.grid, self.settings["base"], W, H, c["az"], c["el"], c["zoom"],
+                           (c["pan"][0] / f, c["pan"][1] / f), self.zscale.get_value(), self.grads)
+            img = np.ascontiguousarray(img)
+            pb = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(img.tobytes()),
+                                                 GdkPixbuf.Colorspace.RGB, False, 8,
+                                                 W, H, W * 3)
+            self.r3d_cache = (key, pb)
+        pb = self.r3d_cache[1]
+        cr.save()
+        cr.scale(f, f)
+        Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+        cr.paint()
+        cr.restore()
+        cr.set_source_rgba(1, 1, 1, 0.6)
+        cr.set_font_size(11)
+        cr.move_to(8, a.height - 8)
+        cr.show_text("Linke Maustaste: drehen · Rechte/Mittlere: verschieben · Rad: zoomen · "
+                     "Doppelklick: zurücksetzen")
+
+    def on_press(self, _w, ev):
+        if not self.is3d() or self.grid is None:
+            return
+        if ev.type == Gdk.EventType._2BUTTON_PRESS:
+            self.cam = dict(az=-25.0, el=40.0, zoom=1.0, pan=[0.0, 0.0])
+            self.drag = None
+            self.area.queue_draw()
+            return
+        self.drag = (ev.button, ev.x, ev.y, dict(self.cam, pan=list(self.cam["pan"])))
+
+    def on_release(self, _w, ev):
+        if self.drag:
+            self.drag = None
+            self.area.queue_draw()
+
+    def on_scroll(self, _w, ev):
+        if not self.is3d() or self.grid is None:
+            return
+        if ev.direction == Gdk.ScrollDirection.UP:
+            f = 1.15
+        elif ev.direction == Gdk.ScrollDirection.DOWN:
+            f = 1 / 1.15
+        elif ev.direction == Gdk.ScrollDirection.SMOOTH:
+            f = 1.15 ** (-ev.delta_y)
+        else:
+            return
+        self.cam["zoom"] = max(0.2, min(30.0, self.cam["zoom"] * f))
+        self.area.queue_draw()
+
+    def on_motion(self, _w, ev):
+        if self.grid is None:
+            return
+        if self.is3d():
+            if self.drag:
+                btn, x0, y0, c0 = self.drag
+                dx, dy = ev.x - x0, ev.y - y0
+                if btn == 1:
+                    self.cam["az"] = (c0["az"] + dx * 0.4) % 360
+                    self.cam["el"] = max(5.0, min(90.0, c0["el"] + dy * 0.3))
+                else:
+                    self.cam["pan"] = [c0["pan"][0] + dx, c0["pan"][1] + dy]
+                self.area.queue_draw()
+            return
+        g = self.grid
+        s, ox, oy = self.view_transform()
+        x = (ev.x - ox) / s - g.ox
+        y = g.height - (ev.y - oy) / s - g.oy
+        i, j = g.to_index(x, y)
+        if 0 <= i <= g.ny - 1 and 0 <= j <= g.nx - 1:
+            z = g.z[int(round(i)), int(round(j))]
+            if self.settings["zzero"] == "bottom":
+                z += g.depth + self.settings["base"]
+            self.coord.set_text("X %.2f  Y %.2f  Z %.2f" % (x, y, z))
+        else:
+            self.coord.set_text("")
+
+    # ---------- Berechnung ----------
+    def op_key(self, kind):
+        keys = sorted(k for k in self.settings if k.startswith(kind[0] + "_"))
+        return (self.grid_version,) + tuple(self.settings[k] for k in keys) + \
+            tuple(self.settings[k] for k in ("clearance", "tol"))
+
+    def needed_ops(self, kinds):
+        s = self.settings
+        need = []
+        for k in kinds:
+            if not s[k[0] + "_enable"]:
+                continue
+            if k in self.paths and self.paths[k][0] == self.op_key(k):
+                continue
+            need.append(k)
+        return need
+
+    def run_job(self, kinds, after=None):
+        """Berechnet fehlende Bahnen im Hintergrund, dann after()."""
+        need = self.needed_ops(kinds)
+        if not need:
+            if after:
+                after()
+            return
+        grid = self.grid
+        s = dict(self.settings)
+        m = {k: s[k] for k in MACHINE_KEYS}
+        keys = {k: self.op_key(k) for k in need}
+        self.busy = True
+        self.cancel = False
+        self.b_cancel.set_sensitive(True)
+        self.update_sensitivity()
+
+        def progress(f, text):
+            if self.cancel:
+                raise Cancelled()
+            GLib.idle_add(self.set_progress, f, text)
+
+        def work():
+            res, err = {}, None
+            try:
+                for n, k in enumerate(need):
+                    sub = (lambda f, t, n=n: progress((n + f) / len(need), t))
+                    if k == "rough":
+                        polys = roughing_paths(grid, s, m, sub)
+                        op = dict(name="Schruppen", tool_no=s["r_toolno"],
+                                  tool=tool_desc(s["r_tool"], s["r_dia"]),
+                                  rpm=s["r_rpm"], feed=s["r_feed"], plunge=s["r_plunge"],
+                                  polys=polys)
+                    else:
+                        polys = finishing_paths(grid, s, m, sub)
+                        op = dict(name="Schlichten", tool_no=s["f_toolno"],
+                                  tool=tool_desc(s["f_tool"], s["f_dia"], s["f_angle"]),
+                                  rpm=s["f_rpm"], feed=s["f_feed"], plunge=s["f_plunge"],
+                                  polys=polys)
+                    op["minutes"] = estimate_minutes(op, m, m["safe_z"])
+                    res[k] = (keys[k], op)
+            except Cancelled:
+                err = "Abgebrochen."
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                err = "Fehler bei der Berechnung: %s" % e
+            GLib.idle_add(done, res, err)
+
+        def done(res, err):
+            self.busy = False
+            self.b_cancel.set_sensitive(False)
+            self.progress.set_fraction(0)
+            self.progress.set_text("")
+            if grid is self.grid:
+                self.paths.update(res)
+            self.update_sensitivity()
+            self.area.queue_draw()
+            if err:
+                self.set_status(err)
+            elif grid is not self.grid:
+                self.set_status("Relief wurde während der Berechnung geändert – bitte neu berechnen.")
+            else:
+                self.show_path_stats()
+                if after and grid is self.grid:
+                    after()
+            return False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def set_progress(self, f, text):
+        self.progress.set_fraction(max(0.0, min(1.0, f)))
+        self.set_status(text)
+        return False
+
+    def show_path_stats(self):
+        parts = []
+        for k in ("rough", "finish"):
+            if k in self.paths:
+                op = self.paths[k][1]
+                npts = sum(len(p.pts) for p in op["polys"])
+                parts.append("%s: %d Züge, %d Punkte, ca. %d min"
+                             % (op["name"], len(op["polys"]), npts, round(op["minutes"])))
+        if parts:
+            self.set_status("  |  ".join(parts))
+
+    def on_calc(self, _b):
+        if self.grid is None or self.busy:
+            return
+        s = self.settings
+        if not s["r_enable"] and not s["f_enable"]:
+            self.set_status("Weder Schruppen noch Schlichten aktiv.")
+            return
+        self.run_job(["rough", "finish"], self.show_path_stats)
+
+    def on_cancel(self, _b):
+        self.cancel = True
+
+    # ---------- Export ----------
+    def ask_save(self, title, name, pattern):
+        dlg = Gtk.FileChooserDialog(title=title, parent=self,
+                                    action=Gtk.FileChooserAction.SAVE)
+        dlg.add_buttons("_Abbrechen", Gtk.ResponseType.CANCEL,
+                        "_Speichern", Gtk.ResponseType.ACCEPT)
+        dlg.set_do_overwrite_confirmation(True)
+        dlg.set_current_name(name)
+        if self.src_path:
+            dlg.set_current_folder(os.path.dirname(os.path.abspath(self.src_path)))
+        flt = Gtk.FileFilter()
+        flt.set_name(pattern)
+        flt.add_pattern(pattern)
+        dlg.add_filter(flt)
+        path = dlg.get_filename() if dlg.run() == Gtk.ResponseType.ACCEPT else None
+        dlg.destroy()
+        return path
+
+    def on_export(self, _mi, kind):
+        if self.grid is None or self.busy:
+            return
+        base = os.path.splitext(os.path.basename(self.src_path or "relief"))[0]
+        s = self.settings
+        if kind == "stl":
+            path = self.ask_save("STL speichern", base + "_relief.stl", "*.stl")
+            if path:
+                try:
+                    n = write_stl(path, self.grid, s["base"], s["stl_step"])
+                    self.set_status("STL gespeichert: %s (%d Dreiecke)" % (path, n))
+                except Exception as e:
+                    self.error("STL konnte nicht gespeichert werden:\n%s" % e)
+            return
+        kinds = {"rough": ["rough"], "finish": ["finish"], "both": ["rough", "finish"]}[kind]
+        kinds = [k for k in kinds if s[k[0] + "_enable"]]
+        if not kinds:
+            self.error("Die gewählte Bearbeitung ist deaktiviert.")
+            return
+        if kind == "both" and len(kinds) == 2 and s["r_toolno"] == s["f_toolno"]:
+            self.set_status("Hinweis: Schrupp- und Schlichtwerkzeug haben dieselbe Nummer.")
+        suffix = {"rough": "_schruppen", "finish": "_schlichten", "both": "_komplett"}[kind]
+        path = self.ask_save("G-Code speichern", base + suffix + ".ngc", "*.ngc")
+        if not path:
+            return
+
+        def write():
+            ops = [self.paths[k][1] for k in kinds if k in self.paths]
+            try:
+                m = {k: s[k] for k in MACHINE_KEYS}
+                t = write_gcode(path, ops, s, m, self.grid, self.src_path)
+                self.set_status("G-Code gespeichert: %s (geschätzt ca. %d min)" % (path, round(t)))
+            except Exception as e:
+                self.error("G-Code konnte nicht gespeichert werden:\n%s" % e)
+
+        self.run_job(kinds, write)
+
+    # ---------- Diverses ----------
+    def set_status(self, text):
+        self.status.set_text(text)
+        return False
+
+    def error(self, text):
+        d = Gtk.MessageDialog(transient_for=self, modal=True,
+                              message_type=Gtk.MessageType.ERROR,
+                              buttons=Gtk.ButtonsType.OK, text=text)
+        d.run()
+        d.destroy()
+
+    def load_config(self):
+        try:
+            with open(CONFIG_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            d = defaults()
+            out = {}
+            for k, v in data.items():
+                if k not in d:
+                    continue
+                if type(v) is type(d[k]):
+                    out[k] = v
+                elif isinstance(d[k], float) and isinstance(v, int) and not isinstance(v, bool):
+                    out[k] = float(v)
+            return out
+        except Exception:
+            return {}
+
+    def on_quit(self, *_):
+        try:
+            os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.settings, f, indent=1)
+        except Exception:
+            pass
+        Gtk.main_quit()
+        return False
+
+
+def main():
+    initial = sys.argv[1] if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]) else None
+    ReliefApp(initial)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

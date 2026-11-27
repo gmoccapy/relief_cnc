@@ -1,0 +1,52 @@
+# ReliefCNC
+
+Wandelt Fotos und Grafiken in ein Relief um und exportiert es als **STL** oder als
+**LinuxCNC-G-Code** für eine 3-Achs-Fräse (Schruppen + Schlichten).
+
+## Installation (Debian/Ubuntu/Mint)
+
+```bash
+sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 python3-numpy python3-pil python3-scipy
+```
+
+`python3-scipy` ist optional, macht die Werkzeugkorrektur aber deutlich schneller.
+
+## Start
+
+```bash
+python3 relief_cnc.py [bild.png]
+```
+
+## Bedienung
+
+1. **Bild öffnen** (PNG, JPG, BMP, TIFF, 16-Bit-Graustufen-PNG …). Hell = hoch, dunkel = tief
+   (umkehrbar), transparente Bereiche = tief.
+2. Reiter **Relief**: Breite/Höhe in mm (mit gesperrtem Seitenverhältnis), Skalierung in %,
+   Rasterauflösung, Relieftiefe, Gamma, Spiegeln, Nullpunkt XY (unten links / Mitte)
+   und Nullpunkt Z (Werkstückoberfläche / Werkstückunterseite).
+   **Glättung gegen Spitzen** (wichtig bei Fotos):
+   * *Entrauschen (Median)*: entfernt einzelne Ausreißer (Lichtreflexe, Bildrauschen), Kanten bleiben erhalten.
+   * *Weichzeichnen (Gauß)*: rundet alles weich ab.
+   * *Max. Flankenwinkel*: keine Flanke wird steiler als der eingestellte Winkel, Nadeln werden zu
+     druckbaren Kegeln. Modus „Mittig“ lässt die Kontur an ihrem Platz.
+   * Startwerte für Fotos: Median 0,5–1 mm, Gauß 0,3–0,6 mm, Flankenwinkel 55–65°.
+3. Reiter **Schruppen** / **Schlichten**: Werkzeug, Richtung (X, Y oder kreuzweise),
+   Zickzack oder Einwegfräsen, Zustellung, Bahnabstand, Aufmaß, Drehzahl, Vorschübe.
+   Die **3D-Ansicht** zeigt das Relief mit Sockel so, wie es gedruckt oder gefräst wird:
+   linke Maustaste drehen, rechte/mittlere verschieben, Mausrad zoomen, Doppelklick setzt zurück.
+   „Z-Überhöhung“ wirkt nur auf die Anzeige.
+4. **Werkzeugwege berechnen**: Die Bahnen werden in der Vorschau angezeigt, zusammen mit der
+   geschätzten Laufzeit.
+5. **Exportieren**: STL, G-Code Schruppen, G-Code Schlichten oder beides in einer Datei
+   (mit `T… M6`-Werkzeugwechsel).
+
+## Technik
+
+* Werkzeugkorrektur nach dem Drop-Cutter-Prinzip auf dem Höhenraster für Schaft-, Kugel- und
+  V-Fräser. Das Werkzeug verletzt die Reliefoberfläche nicht (Abweichung ≤ eingestellte Toleranz).
+* Schruppen in Z-Ebenen; bereits freie Bereiche werden übersprungen.
+* Verbindungen zwischen benachbarten Bahnen werden ohne Rückzug gefahren, auf der Höhe der
+  höchsten Stelle dazwischen.
+* Punktreduktion mit fester Z-Toleranz, `G64 P…` für flüssige Bahnsteuerung.
+* STL-Ausgabe als geschlossener, wasserdichter Körper mit Sockel.
+* Die Einstellungen werden in `~/.config/relief-cnc/settings.json` gespeichert.
