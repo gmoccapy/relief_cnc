@@ -44,7 +44,15 @@ python3 relief_cnc.py [bild.png]
      weggeschnitten. Weiße Schrift innerhalb der Form bleibt erhalten. Die Schwelle legt fest,
      was als „weiß“ gilt.
    * *Aus Transparenz*: transparente Bildbereiche liegen außerhalb (PNG mit Alphakanal).
-   * *Umriss verkleinern*: schneidet einen schmalen Saum ab, damit helle Kantenpixel keinen
+   * *Aus DXF-Datei*: Die Form kommt aus einer DXF-Zeichnung (z. B. Schlüsselanhänger).
+     Innenkonturen wie das Loch für den Ring werden zu echten Löchern (Gerade-Ungerade-Regel).
+     Unterstützt: LINE, ARC, CIRCLE, LWPOLYLINE/POLYLINE (auch mit Bögen), ELLIPSE, SPLINE.
+     Lose Linien und Bögen werden automatisch zu geschlossenen Konturen verkettet. Einheiten
+     werden aus `$INSUNITS` übernommen (Standard mm), „DXF-Maßstab“ skaliert zusätzlich.
+     Das Bild wird mittig in die Form gelegt (Größe über Breite/Höhe, Lage über „Bild
+     versetzen“). Beispiel: `beispiele/schluesselanhaenger_60x30.dxf`.
+     Binäre DXF und Blöcke (INSERT) werden nicht unterstützt.
+   * *Umriss verkleinern* (nur bei „Weißer Hintergrund weg“ und „Aus Transparenz“): schneidet einen schmalen Saum ab, damit helle Kantenpixel keinen
      erhöhten Rand bilden.
 
    Im STL folgen Sockel und Seitenwände dem Umriss. Beim Fräsen bleibt das Rohteil außerhalb

@@ -173,15 +173,298 @@ def compute_mask(a, alpha, s, rx, ry):
             edge = edge[edge > 0]
             bg = np.isin(lab, edge)
         m = ~bg
-    if s["shrink"] > 0 and m.any() and not m.all():
+    if shape in ("white", "alpha") and s["shrink"] > 0 and m.any() and not m.all():
         m = m & (chamfer_distance(~m, rx, ry) > s["shrink"] - 1e-9)
     if not m.any():
         return None
     return m
 
 
+# ---------------------------------------------------------------------------
+#  DXF als Grundform (ohne Zusatzbibliothek)
+# ---------------------------------------------------------------------------
+
+def _arc_pts(cx, cy, r, a0, a1, seg=0.2):
+    """Punkte auf einem Bogen von a0 nach a1 (Bogenmaß, a1 > a0 = gegen Uhrzeiger)."""
+    n = max(4, int(math.ceil(abs(a1 - a0) * r / seg)))
+    t = np.linspace(a0, a1, n + 1)
+    return np.column_stack((cx + r * np.cos(t), cy + r * np.sin(t)))
+
+
+def _bulge_pts(p, q, b):
+    """Polylinien-Segment p->q mit Ausbuchtung b (DXF-Bulge)."""
+    if abs(b) < 1e-9:
+        return np.array([p, q])
+    th = 4 * math.atan(b)
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    c = math.hypot(dx, dy)
+    if c < 1e-12:
+        return np.array([p, q])
+    r = c / (2 * math.sin(abs(th) / 2))
+    mx, my = (p[0] + q[0]) / 2, (p[1] + q[1]) / 2
+    h = math.sqrt(max(r * r - c * c / 4, 0.0))
+    sgn = 1 if (b > 0) == (abs(th) < math.pi) else -1
+    cx, cy = mx - sgn * h * dy / c, my + sgn * h * dx / c
+    a0 = math.atan2(p[1] - cy, p[0] - cx)
+    a1 = a0 + th
+    pts = _arc_pts(cx, cy, r, a0, a1)
+    pts[0], pts[-1] = p, q
+    return pts
+
+
+def _bspline(ctrl, knots, deg, weights=None, n=200):
+    ctrl = np.asarray(ctrl, float)
+    k = np.asarray(knots, float)
+    w = np.ones(len(ctrl)) if weights is None or len(weights) != len(ctrl) else np.asarray(weights, float)
+    if len(k) != len(ctrl) + deg + 1:          # fehlende/ungültige Knoten: gleichmäßig, geklemmt
+        inner = max(0, len(ctrl) - deg - 1)
+        k = np.concatenate((np.zeros(deg + 1), np.arange(1, inner + 1) / (inner + 1), np.ones(deg + 1)))
+    t = np.linspace(k[deg], k[len(ctrl)], n)
+    out = []
+    for tt in t:
+        j = np.searchsorted(k, tt, side="right") - 1
+        j = min(max(j, deg), len(ctrl) - 1)
+        d = [ctrl[i] * w[i] for i in range(j - deg, j + 1)]
+        dw = [w[i] for i in range(j - deg, j + 1)]
+        for r in range(1, deg + 1):
+            for i in range(deg, r - 1, -1):
+                ii = i + j - deg
+                den = k[ii + deg - r + 1] - k[ii]
+                a = 0.0 if den == 0 else (tt - k[ii]) / den
+                d[i] = (1 - a) * d[i - 1] + a * d[i]
+                dw[i] = (1 - a) * dw[i - 1] + a * dw[i]
+        out.append(d[deg] / dw[deg])
+    return np.array(out)
+
+
+def _read_dxf_pairs(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.startswith(b"AutoCAD Binary DXF"):
+        raise ValueError("Binäre DXF-Dateien werden nicht unterstützt – bitte als ASCII-DXF speichern.")
+    lines = raw.decode("utf-8", "replace").splitlines()
+    return [(lines[i].strip(), lines[i + 1].strip()) for i in range(0, len(lines) - 1, 2)]
+
+
+def parse_dxf(path):
+    """Liest Konturen aus einer DXF-Datei. Liefert (geschlossene Schleifen als
+    (N,2)-Arrays in mm, Anzahl offener Reststücke)."""
+    pairs = _read_dxf_pairs(path)
+    units = 4
+    for i, (c, v) in enumerate(pairs):
+        if c == "9" and v == "$INSUNITS" and i + 1 < len(pairs):
+            try:
+                units = int(pairs[i + 1][1])
+            except ValueError:
+                pass
+            break
+    scale = {1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0}.get(units, 1.0)
+    # Entitäten aus der ENTITIES-Sektion sammeln
+    ents, cur, in_ent = [], None, False
+    for i, (c, v) in enumerate(pairs):
+        if c == "2" and i > 0 and pairs[i - 1] == ("0", "SECTION"):
+            in_ent = v == "ENTITIES"
+            continue
+        if not in_ent:
+            continue
+        if c == "0":
+            if cur is not None:
+                ents.append(cur)
+            cur = [v, []]
+            if v == "ENDSEC":
+                in_ent = False
+                cur = None
+        elif cur is not None:
+            cur[1].append((int(c) if c.lstrip("-").isdigit() else -1, v))
+    if cur is not None:
+        ents.append(cur)
+
+    closed, pieces = [], []
+
+    def fl(v):
+        try:
+            return float(v)
+        except ValueError:
+            return 0.0
+
+    k = 0
+    while k < len(ents):
+        typ, data = ents[k]
+        d = {}
+        for c, v in data:
+            d.setdefault(c, v)
+        if typ == "LINE":
+            pieces.append(np.array([[fl(d.get(10, 0)), fl(d.get(20, 0))],
+                                    [fl(d.get(11, 0)), fl(d.get(21, 0))]]))
+        elif typ == "CIRCLE":
+            r = fl(d.get(40, 0))
+            if r > 0:
+                closed.append(_arc_pts(fl(d.get(10, 0)), fl(d.get(20, 0)), r, 0, 2 * math.pi)[:-1])
+        elif typ == "ARC":
+            a0, a1 = math.radians(fl(d.get(50, 0))), math.radians(fl(d.get(51, 0)))
+            if a1 <= a0:
+                a1 += 2 * math.pi
+            pieces.append(_arc_pts(fl(d.get(10, 0)), fl(d.get(20, 0)), fl(d.get(40, 0)), a0, a1))
+        elif typ == "ELLIPSE":
+            cx, cy = fl(d.get(10, 0)), fl(d.get(20, 0))
+            mx, my = fl(d.get(11, 1)), fl(d.get(21, 0))
+            ratio = fl(d.get(40, 1))
+            t0, t1 = fl(d.get(41, 0)), fl(d.get(42, 2 * math.pi))
+            if t1 <= t0:
+                t1 += 2 * math.pi
+            a = math.hypot(mx, my)
+            ang = math.atan2(my, mx)
+            n = max(16, int(a * (t1 - t0) / 0.2))
+            t = np.linspace(t0, t1, n + 1)
+            ex, ey = a * np.cos(t), a * ratio * np.sin(t)
+            P = np.column_stack((cx + ex * math.cos(ang) - ey * math.sin(ang),
+                                 cy + ex * math.sin(ang) + ey * math.cos(ang)))
+            if abs((t1 - t0) - 2 * math.pi) < 1e-6:
+                closed.append(P[:-1])
+            else:
+                pieces.append(P)
+        elif typ in ("LWPOLYLINE", "POLYLINE"):
+            flag = int(fl(d.get(70, 0)))
+            verts = []                                  # [x, y, bulge]
+            if typ == "LWPOLYLINE":
+                for c, v in data:
+                    if c == 10:
+                        verts.append([fl(v), 0.0, 0.0])
+                    elif c == 20 and verts:
+                        verts[-1][1] = fl(v)
+                    elif c == 42 and verts:
+                        verts[-1][2] = fl(v)
+            else:
+                k += 1
+                while k < len(ents) and ents[k][0] == "VERTEX":
+                    vd = {}
+                    for c, v in ents[k][1]:
+                        vd.setdefault(c, v)
+                    verts.append([fl(vd.get(10, 0)), fl(vd.get(20, 0)), fl(vd.get(42, 0))])
+                    k += 1
+            if len(verts) >= 2:
+                is_closed = bool(flag & 1)
+                segs = []
+                m = len(verts) if is_closed else len(verts) - 1
+                for i in range(m):
+                    p, q = verts[i], verts[(i + 1) % len(verts)]
+                    seg = _bulge_pts((p[0], p[1]), (q[0], q[1]), p[2])
+                    segs.append(seg if not segs else seg[1:])
+                P = np.vstack(segs)
+                if is_closed:
+                    closed.append(P[:-1])
+                else:
+                    pieces.append(P)
+            if typ == "POLYLINE":
+                continue
+        elif typ == "SPLINE":
+            deg = int(fl(d.get(71, 3)))
+            flag = int(fl(d.get(70, 0)))
+            ctrl, fit, knots, wts = [], [], [], []
+            for c, v in data:
+                if c == 10:
+                    ctrl.append([fl(v), 0.0])
+                elif c == 20 and ctrl:
+                    ctrl[-1][1] = fl(v)
+                elif c == 11:
+                    fit.append([fl(v), 0.0])
+                elif c == 21 and fit:
+                    fit[-1][1] = fl(v)
+                elif c == 40:
+                    knots.append(fl(v))
+                elif c == 41:
+                    wts.append(fl(v))
+            if len(ctrl) > deg:
+                P = _bspline(ctrl, knots, deg, wts, n=max(50, 20 * len(ctrl)))
+            elif len(fit) >= 2:
+                P = np.array(fit)
+            else:
+                P = None
+            if P is not None:
+                if flag & 1 or np.hypot(*(P[0] - P[-1])) < 1e-6:
+                    closed.append(P[:-1] if np.hypot(*(P[0] - P[-1])) < 1e-6 else P)
+                else:
+                    pieces.append(P)
+        k += 1
+
+    # offene Stücke zu geschlossenen Schleifen verketten
+    allp = np.vstack(closed + pieces) if (closed or pieces) else np.zeros((0, 2))
+    if len(allp) == 0:
+        raise ValueError("Die DXF-Datei enthält keine unterstützten Konturen "
+                         "(LINE, ARC, CIRCLE, LWPOLYLINE, POLYLINE, ELLIPSE, SPLINE).")
+    tol = max(1e-3, 1e-4 * float(np.ptp(allp, axis=0).max()))
+    open_left = 0
+    pieces = [p for p in pieces if len(p) >= 2]
+    while pieces:
+        chain = pieces.pop(0)
+        changed = True
+        while changed:
+            changed = False
+            if np.hypot(*(chain[0] - chain[-1])) <= tol and len(chain) > 2:
+                break
+            for i, p in enumerate(pieces):
+                if np.hypot(*(p[0] - chain[-1])) <= tol:
+                    chain = np.vstack((chain, p[1:]))
+                elif np.hypot(*(p[-1] - chain[-1])) <= tol:
+                    chain = np.vstack((chain, p[::-1][1:]))
+                elif np.hypot(*(p[-1] - chain[0])) <= tol:
+                    chain = np.vstack((p, chain[1:]))
+                elif np.hypot(*(p[0] - chain[0])) <= tol:
+                    chain = np.vstack((p[::-1], chain[1:]))
+                else:
+                    continue
+                pieces.pop(i)
+                changed = True
+                break
+        if np.hypot(*(chain[0] - chain[-1])) <= tol and len(chain) > 3:
+            closed.append(chain[:-1])
+        else:
+            open_left += 1
+    loops = [L * scale for L in closed if len(L) >= 3]
+    if not loops:
+        raise ValueError("Keine geschlossene Kontur in der DXF-Datei gefunden.")
+    return loops, open_left
+
+
+_DXF_CACHE = {}
+
+
+def load_dxf(path):
+    key = (path, os.path.getmtime(path))
+    if key not in _DXF_CACHE:
+        _DXF_CACHE.clear()
+        _DXF_CACHE[key] = parse_dxf(path)
+    return _DXF_CACHE[key]
+
+
+def rasterize_loops(loops, xmin, ymax, r, nx, ny):
+    """Exakte Punkt-in-Polygon-Prüfung für alle Rasterpunkte, Gerade-Ungerade-Regel
+    (Innenkonturen = Löcher). Rasterpunkt (i, j) liegt bei x = xmin + j*r, y = ymax - i*r."""
+    cnt = np.zeros((ny, nx + 1), np.int32)
+    for L in loops:
+        P = np.vstack((L, L[:1]))
+        x1, y1, x2, y2 = P[:-1, 0], P[:-1, 1], P[1:, 0], P[1:, 1]
+        # Kanten, die eine Rasterzeile (y = ymax - i*r) kreuzen (halboffene Regel)
+        fi1 = (ymax - y1) / r
+        fi2 = (ymax - y2) / r
+        lo = np.ceil(np.minimum(fi1, fi2)).astype(np.int64)
+        hi = np.ceil(np.maximum(fi1, fi2)).astype(np.int64) - 1
+        for e in np.nonzero(hi >= lo)[0]:
+            rows = np.arange(max(lo[e], 0), min(hi[e], ny - 1) + 1)
+            if len(rows) == 0:
+                continue
+            yr = ymax - rows * r
+            t = (yr - y1[e]) / (y2[e] - y1[e])
+            xc = x1[e] + t * (x2[e] - x1[e])
+            jc = np.clip(np.floor((xc - xmin) / r).astype(np.int64) + 1, 0, nx)
+            np.add.at(cnt, (rows, jc), 1)
+    # Punkte rechts eines Schnittpunkts werden umgeschaltet
+    return (np.cumsum(cnt, axis=1)[:, :nx] % 2).astype(bool)
+
+
 def build_heightmap(gray, s, alpha=None):
     W, H, res = s["width"], s["height"], s["res"]
+    dxf_mask = None
     nx = max(2, int(round(W / res)) + 1)
     ny = max(2, int(round(H / res)) + 1)
     g = gray
@@ -189,33 +472,51 @@ def build_heightmap(gray, s, alpha=None):
         g = g.transpose(Image.FLIP_LEFT_RIGHT)
         if alpha is not None:
             alpha = alpha.transpose(Image.FLIP_LEFT_RIGHT)
-    if s["shape"] == "circle":
-        # Kreis mit freiem Durchmesser: Bild mittig (verschiebbar) auf quadratischer
-        # Fläche; außerhalb des Bildes wird mit der Randfarbe des Bildes aufgefüllt.
-        D = s["circle_d"] if s["circle_d"] > 0 else math.hypot(W, H)
-        n = max(3, int(round(D / res)) + 1)
-        r = D / (n - 1)
+    if s["shape"] == "dxf" and not s["dxf_file"]:
+        raise ValueError("Für die Grundform „Aus DXF-Datei“ bitte eine DXF-Datei wählen.")
+    if s["shape"] in ("circle", "dxf"):
+        # Kreis bzw. DXF-Form: Bild mittig (verschiebbar) auf der Fläche der Form;
+        # außerhalb des Bildes wird mit der Randfarbe des Bildes aufgefüllt.
+        if s["shape"] == "dxf":
+            loops, _ = load_dxf(s["dxf_file"])
+            f = s["dxf_scale"] / 100.0
+            loops = [L * f for L in loops]
+            allp = np.vstack(loops)
+            # Rand von 1,5 Rasterweiten: gerade DXF-Kanten liegen dann zwischen den
+            # Rasterpunkten statt genau darauf (sonst fehlt einseitig eine Zeile)
+            xmin, ymin = allp.min(axis=0) - 1.5 * res
+            xmax, ymax = allp.max(axis=0) + 1.5 * res
+            DW, DH = max(xmax - xmin, 1e-3), max(ymax - ymin, 1e-3)
+        else:
+            DW = DH = s["circle_d"] if s["circle_d"] > 0 else math.hypot(W, H)
+        nxc = max(3, int(round(DW / res)) + 1)
+        r = DW / (nxc - 1)
+        nyc = max(3, int(round(DH / r)) + 1)
+        DH = r * (nyc - 1)
+        n = (nyc, nxc)
         nxi = max(2, int(round(W / r)) + 1)
         nyi = max(2, int(round(H / r)) + 1)
         ai = np.asarray(g.resize((nxi, nyi), Image.BICUBIC), dtype=np.float64).clip(0.0, 1.0)
         border = np.concatenate((ai[0], ai[-1], ai[:, 0], ai[:, -1]))
-        a = np.full((n, n), float(np.median(border)))
-        j0 = int(round((n - nxi) / 2 + s["img_dx"] / r))
-        i0 = int(round((n - nyi) / 2 - s["img_dy"] / r))
+        a = np.full(n, float(np.median(border)))
+        j0 = int(round((nxc - nxi) / 2 + s["img_dx"] / r))
+        i0 = int(round((nyc - nyi) / 2 - s["img_dy"] / r))
 
         def place(dst, src):
             di0, dj0 = max(0, i0), max(0, j0)
-            di1, dj1 = min(n, i0 + nyi), min(n, j0 + nxi)
+            di1, dj1 = min(nyc, i0 + nyi), min(nxc, j0 + nxi)
             if di1 > di0 and dj1 > dj0:
                 dst[di0:di1, dj0:dj1] = src[di0 - i0:di1 - i0, dj0 - j0:dj1 - j0]
 
         place(a, ai)
         if alpha is not None:
-            al = np.zeros((n, n))
+            al = np.zeros(n)
             place(al, np.asarray(alpha.resize((nxi, nyi), Image.BILINEAR), dtype=np.float64))
             alpha = al
-        W = H = D
-        nx = ny = n
+        if s["shape"] == "dxf":
+            dxf_mask = rasterize_loops(loops, xmin, ymin + DH, r, nxc, nyc)
+        W, H = DW, DH
+        nx, ny = nxc, nyc
     else:
         g = g.resize((nx, ny), Image.BICUBIC)
         a = np.asarray(g, dtype=np.float64).clip(0.0, 1.0)
@@ -223,7 +524,8 @@ def build_heightmap(gray, s, alpha=None):
             alpha = np.asarray(alpha.resize((nx, ny), Image.BILINEAR), dtype=np.float64)
     src = a.copy()
     rmin = min(W / (nx - 1), H / (ny - 1))
-    mask = compute_mask(a, alpha, s, W / (nx - 1), H / (ny - 1))
+    mask = compute_mask(a, alpha, s, W / (nx - 1), H / (ny - 1)) if dxf_mask is None \
+        else (dxf_mask if dxf_mask.any() else None)
     if mask is not None:
         a = fill_outside(a, mask)
     if s["median"] > 0:                       # Entrauschen: entfernt Einzelspitzen
@@ -667,6 +969,10 @@ def signed_distance(mask, rx, ry):
               - ndi.distance_transform_edt(mask, sampling=(ry, rx)))
     else:
         sd = chamfer_distance(mask, rx, ry) - chamfer_distance(~mask, rx, ry)
+    # Abstände sind bis zur Mitte der Randpunkte gemessen; die eigentliche Kante
+    # liegt eine halbe Rasterweite davor -> korrigieren
+    h = 0.25 * (rx + ry)
+    sd = np.where(sd > 0, sd - h, sd + h)
     return gaussian_blur(sd, 1.0, 1.0)
 
 
@@ -1199,7 +1505,9 @@ PAGES = [
         ("shape", "Grundform", "combo", "rect",
          [("rect", "Rechteck (ganzes Bild)"), ("ellipse", "Ellipse (ins Bild)"),
           ("circle", "Kreis (Ø frei)"), ("white", "Weißer Hintergrund weg"),
-          ("alpha", "Aus Transparenz")]),
+          ("alpha", "Aus Transparenz"), ("dxf", "Aus DXF-Datei")]),
+        ("dxf_file", "DXF-Datei", "file", ""),
+        ("dxf_scale", "DXF-Maßstab [%]", "num", 100.0, 1, 10000, 5, 1),
         ("circle_d", "Kreis-Ø [mm] (0 = automatisch)", "num", 0.0, 0, 5000, 1, 2),
         ("img_dx", "Bild versetzen X [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
         ("img_dy", "Bild versetzen Y [mm]", "num", 0.0, -2500, 2500, 0.5, 2),
@@ -1281,7 +1589,7 @@ PAGES = [
     ]),
 ]
 
-RELIEF_KEYS = {"shape", "bg_thresh", "shrink", "circle_d", "img_dx", "img_dy",
+RELIEF_KEYS = {"shape", "bg_thresh", "shrink", "circle_d", "img_dx", "img_dy", "dxf_file", "dxf_scale",
                "width", "height", "res", "depth", "invert", "normalize", "gamma",
                "blur", "mirror", "origin", "median", "slope", "slope_mode"}
 MACHINE_KEYS = ("safe_z", "clearance", "tol", "rapid", "g64", "g43",
@@ -1484,6 +1792,19 @@ class ReliefApp(Gtk.Window):
                 grid.attach(box, 1, row, 1, 1)
                 self.scale_spin = sp
                 w = None
+            elif typ == "file":
+                w = Gtk.FileChooserButton(title=label, action=Gtk.FileChooserAction.OPEN)
+                flt = Gtk.FileFilter()
+                flt.set_name("DXF-Dateien")
+                flt.add_pattern("*.dxf")
+                flt.add_pattern("*.DXF")
+                w.add_filter(flt)
+                if self.settings[key] and os.path.isfile(self.settings[key]):
+                    w.set_filename(self.settings[key])
+                w.set_hexpand(True)
+                w.connect("file-set", self.on_setting, key)
+                grid.attach(self.field_label(label), 0, row, 1, 1)
+                grid.attach(w, 1, row, 1, 1)
             elif typ == "combo":
                 w = Gtk.ComboBoxText()
                 for cid, clbl in it[4]:
@@ -1518,6 +1839,8 @@ class ReliefApp(Gtk.Window):
             return w.get_active()
         if typ == "combo":
             return w.get_active_id()
+        if typ == "file":
+            return w.get_filename() or ""
         if typ == "int":
             return int(w.get_value())
         return float(w.get_value())
@@ -1530,6 +1853,11 @@ class ReliefApp(Gtk.Window):
                 w.set_active(bool(value))
             elif typ == "combo":
                 w.set_active_id(str(value))
+            elif typ == "file":
+                if value:
+                    w.set_filename(value)
+                else:
+                    w.unselect_all()
             else:
                 w.set_value(value)
         finally:
@@ -1583,9 +1911,12 @@ class ReliefApp(Gtk.Window):
             self.widgets["f_zigzag"][0].set_sensitive(s["f_enable"] and s["f_dir"] != "contour")
         if "bg_thresh" in self.widgets:
             self.widgets["bg_thresh"][0].set_sensitive(s["shape"] == "white")
-            self.widgets["shrink"][0].set_sensitive(s["shape"] != "rect")
-            for k in ("circle_d", "img_dx", "img_dy"):
-                self.widgets[k][0].set_sensitive(s["shape"] == "circle")
+            self.widgets["shrink"][0].set_sensitive(s["shape"] in ("white", "alpha"))
+            self.widgets["circle_d"][0].set_sensitive(s["shape"] == "circle")
+            for k in ("img_dx", "img_dy"):
+                self.widgets[k][0].set_sensitive(s["shape"] in ("circle", "dxf"))
+            for k in ("dxf_file", "dxf_scale"):
+                self.widgets[k][0].set_sensitive(s["shape"] == "dxf")
         has = self.grid is not None
         self.b_calc.set_sensitive(has and not self.busy)
         self.exp_button.set_sensitive(has and not self.busy)
@@ -1652,7 +1983,11 @@ class ReliefApp(Gtk.Window):
         if n > 25e6:
             self.set_status("Raster zu groß (%.0f Mio. Punkte) – bitte Auflösung vergröbern." % (n / 1e6))
             return False
-        self.grid = build_heightmap(self.gray, s, self.alpha)
+        try:
+            self.grid = build_heightmap(self.gray, s, self.alpha)
+        except Exception as e:
+            self.set_status("Fehler: %s" % e)
+            return False
         self.grid_version += 1
         self.shade = hillshade(self.grid)
         gy, gx = np.gradient(self.grid.z, self.grid.ry, self.grid.rx)
@@ -1667,6 +2002,16 @@ class ReliefApp(Gtk.Window):
             self.set_status("Kreis Ø %s mm, Bild %s × %s mm, Tiefe %s mm, Raster %d × %d Punkte"
                             % (fmt(g.width), fmt(s["width"]), fmt(s["height"]), fmt(s["depth"]),
                                g.nx, g.ny))
+        if s["shape"] == "dxf":
+            try:
+                loops, open_left = load_dxf(s["dxf_file"])
+                msg = "DXF: %d geschlossene Kontur(en), Form %s × %s mm" % (
+                    len(loops), fmt(g.width), fmt(g.height))
+                if open_left:
+                    msg += " – %d offene Linienzüge ignoriert (nicht geschlossen)" % open_left
+                self.set_status(msg)
+            except Exception:
+                pass
         if s["shape"] == "alpha" and self.alpha is None:
             self.set_status("Das Bild hat keine Transparenz – Grundform „Aus Transparenz“ "
                             "wirkt nicht. Tipp: „Weißer Hintergrund weg“ verwenden.")
