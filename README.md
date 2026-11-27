@@ -98,6 +98,10 @@ ein- und ausblenden. Die Eilgänge zeigen den Weg aller berechneten Bearbeitunge
 
 ## Projekte
 
+**Projekt ▾ → Neues Projekt** (Strg+N) setzt alle Einstellungen außer denen im Reiter
+„Maschine“ zurück. Wird ein neues Bild geöffnet, beginnt ebenfalls ein neues Projekt: Beim
+Speichern wird der Bildname als Projektname vorgeschlagen.
+
 Über **Projekt ▾** (oder Strg+O / Strg+S) werden alle Einstellungen zusammen mit Bild, DXF-Datei
 und 3D-Ansicht als `.rcnc`-Datei gespeichert und wieder geöffnet. Bild und DXF werden relativ
 zum Projekt gespeichert. Liegen sie im selben Ordner wie das Projekt, kann der ganze Ordner

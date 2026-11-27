@@ -1903,7 +1903,8 @@ class ReliefApp(Gtk.Window):
         pmenu = Gtk.Menu()
         accel = Gtk.AccelGroup()
         self.add_accel_group(accel)
-        for lbl, cb, key in (("Projekt öffnen …", self.on_project_open, "o"),
+        for lbl, cb, key in (("Neues Projekt", self.on_project_new, "n"),
+                             ("Projekt öffnen …", self.on_project_open, "o"),
                              ("Projekt speichern", self.on_project_save, "s"),
                              ("Projekt speichern unter …", self.on_project_save_as, None)):
             mi = Gtk.MenuItem(label=lbl)
@@ -2237,17 +2238,21 @@ class ReliefApp(Gtk.Window):
         if dlg.run() == Gtk.ResponseType.ACCEPT:
             path = dlg.get_filename()
             dlg.destroy()
-            self.open_image(path)
+            self.open_image(path, new_project=True)
         else:
             dlg.destroy()
 
-    def open_image(self, path, keep_size=False):
+    def open_image(self, path, keep_size=False, new_project=False):
         try:
             self.gray, self.alpha = load_image(path)
         except Exception as e:
             self.error("Bild konnte nicht geladen werden:\n%s" % e)
             return
         self.src_path = path
+        if new_project:
+            # neues Bild = neues Projekt: beim Speichern wird nach dem Namen gefragt,
+            # vorgeschlagen wird der Bildname
+            self.project_path = None
         self.pix_cache.pop("orig", None)
         self.update_title()
         if self.settings["lock"] and not keep_size:
@@ -2814,6 +2819,27 @@ class ReliefApp(Gtk.Window):
         flt.set_name("ReliefCNC-Projekt (*.rcnc)")
         flt.add_pattern("*.rcnc")
         dlg.add_filter(flt)
+
+    def on_project_new(self, *_):
+        """Alles auf Standard zurücksetzen (außer den Maschineneinstellungen)."""
+        st = defaults()
+        for k in MACHINE_KEYS:
+            st[k] = self.settings[k]
+        for k in self.widgets:
+            if k in st:
+                self.set_widget(k, st[k])
+        self.settings.update(st)
+        self.gray = self.alpha = self.grid = None
+        self.src_path = self.project_path = None
+        self.grid_version += 1
+        self.paths.clear()
+        self.pix_cache = {}
+        self.r3d_cache = (None, None)
+        self.cam = dict(az=-25.0, el=40.0, zoom=1.0, pan=[0.0, 0.0])
+        self.update_title()
+        self.update_sensitivity()
+        self.area.queue_draw()
+        self.set_status("Neues Projekt – bitte ein Bild öffnen.")
 
     def on_project_open(self, *_):
         dlg = Gtk.FileChooserDialog(title="Projekt öffnen", parent=self,
