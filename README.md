@@ -47,7 +47,9 @@ python3 relief_cnc.py [bild.png]
    Zickzack oder Einwegfräsen, Zustellung, Bahnabstand, Aufmaß, Drehzahl, Vorschübe.
    Die **3D-Ansicht** zeigt das Relief mit Sockel so, wie es gedruckt oder gefräst wird:
    linke Maustaste drehen, rechte/mittlere verschieben, Mausrad zoomen, Doppelklick setzt zurück.
-   „Z-Überhöhung“ wirkt nur auf die Anzeige.
+   „Z-Überhöhung“ wirkt nur auf die Anzeige. Nach „Werkzeugwege berechnen“ werden Schrupp-,
+   Schlichtbahnen und Eilgänge auch in der 3D-Ansicht eingezeichnet und drehen mit (die Bahnen
+   liegen immer obenauf; verdeckte Teile werden nicht ausgeblendet).
 4. **Werkzeugwege berechnen**: Die Bahnen werden in der Vorschau angezeigt, zusammen mit der
    geschätzten Laufzeit.
 5. **Exportieren**: STL, G-Code Schruppen, G-Code Schlichten oder beides in einer Datei

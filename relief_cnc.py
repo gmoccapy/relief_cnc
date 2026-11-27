@@ -290,6 +290,31 @@ def _bilinear(img, fi, fj, outside):
     return np.where(ok, v, outside), ok
 
 
+def project3d(grid, base, W, H, az, el, zoom=1.0, pan=(0.0, 0.0), zscale=1.0):
+    """Liefert eine Funktion (x, y, z) -> (sx, sy), die Weltkoordinaten
+    (wie im G-Code, Z = 0 an der Oberfläche) genau wie render3d abbildet."""
+    Wd, Hd = grid.width, grid.height
+    zb = -grid.depth - base
+    a, e = math.radians(az), math.radians(max(5.0, min(90.0, el)))
+    Rv = (math.cos(a), -math.sin(a))
+    Dv = (math.sin(a), math.cos(a))
+    se, ce = math.sin(e), math.cos(e)
+    cx, cy, cz = Wd / 2, Hd / 2, zb * zscale / 2
+    corners = np.array([[x, y, z] for x in (0, Wd) for y in (0, Hd) for z in (0, zb * zscale)])
+    u = (corners[:, 0] - cx) * Rv[0] + (corners[:, 1] - cy) * Rv[1]
+    v = (corners[:, 0] - cx) * Dv[0] + (corners[:, 1] - cy) * Dv[1]
+    yu = v * se + (corners[:, 2] - cz) * ce
+    s = 0.9 * min(W / max(np.ptp(u), 1e-6), H / max(np.ptp(yu), 1e-6)) * zoom
+
+    def proj(x, y, z):
+        xl, yl = np.asarray(x) + grid.ox - cx, np.asarray(y) + grid.oy - cy
+        uu = xl * Rv[0] + yl * Rv[1]
+        vv = xl * Dv[0] + yl * Dv[1]
+        return (W / 2 + pan[0] + uu * s,
+                H / 2 + pan[1] - s * (vv * se + (np.asarray(z) * zscale - cz) * ce))
+    return proj
+
+
 def render3d(grid, base, W, H, az, el, zoom=1.0, pan=(0.0, 0.0), zscale=1.0, grads=None):
     """Orthografische 3D-Ansicht des Reliefs inkl. Sockel. Liefert RGB (H,W,3) uint8."""
     W, H = max(8, int(W)), max(8, int(H))
@@ -304,7 +329,7 @@ def render3d(grid, base, W, H, az, el, zoom=1.0, pan=(0.0, 0.0), zscale=1.0, gra
     u = (corners[:, 0] - cx) * Rv[0] + (corners[:, 1] - cy) * Rv[1]
     v = (corners[:, 0] - cx) * Dv[0] + (corners[:, 1] - cy) * Dv[1]
     yu = v * se + (corners[:, 2] - cz) * ce
-    s = 0.9 * min(W / max(u.ptp(), 1e-6), H / max(yu.ptp(), 1e-6)) * zoom
+    s = 0.9 * min(W / max(np.ptp(u), 1e-6), H / max(np.ptp(yu), 1e-6)) * zoom
     vmin, vmax = v.min(), v.max()
     dv = 0.9 / (s * max(se, 0.12))
     R = int(min(4000, math.ceil((vmax - vmin) / dv) + 1)) + 2
@@ -1420,11 +1445,62 @@ class ReliefApp(Gtk.Window):
         Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
         cr.paint()
         cr.restore()
+        proj = project3d(self.grid, self.settings["base"], a.width, a.height, c["az"], c["el"],
+                         c["zoom"], tuple(c["pan"]), self.zscale.get_value())
+        self.draw_paths_3d(cr, proj)
+        # Nullpunkt mit Achsen
+        g = self.grid
+        L = 0.15 * min(g.width, g.height)
+        x0, y0 = proj(0.0, 0.0, 0.0)
+        cr.set_line_width(2)
+        for (dx, dy, dz), col, name in (((L, 0, 0), (0.9, 0.1, 0.1), "X"),
+                                         ((0, L, 0), (0.1, 0.8, 0.1), "Y"),
+                                         ((0, 0, L), (0.2, 0.5, 1.0), "Z")):
+            x1, y1 = proj(dx, dy, dz)
+            cr.set_source_rgb(*col)
+            cr.move_to(x0, y0)
+            cr.line_to(x1, y1)
+            cr.stroke()
+            cr.move_to(x1 + 3, y1 - 3)
+            cr.show_text(name)
         cr.set_source_rgba(1, 1, 1, 0.6)
         cr.set_font_size(11)
         cr.move_to(8, a.height - 8)
         cr.show_text("Linke Maustaste: drehen · Rechte/Mittlere: verschieben · Rad: zoomen · "
                      "Doppelklick: zurücksetzen")
+
+    def draw_paths_3d(self, cr, proj):
+        """Schrupp-/Schlichtbahnen in der 3D-Ansicht (ohne Verdeckung)."""
+        step = 3 if self.drag else 1                 # beim Drehen ausgedünnt
+        for key, chk, col in (("rough", self.chk_rough, (1.0, 0.5, 0.1)),
+                              ("finish", self.chk_finish, (0.2, 0.6, 1.0))):
+            if key not in self.paths or not chk.get_active():
+                continue
+            polys = self.paths[key][1]["polys"]
+            cr.set_line_width(0.8)
+            cr.set_source_rgba(col[0], col[1], col[2], 0.8)
+            for p in polys:
+                pts = p.pts[::step] if len(p.pts) > 2 * step else p.pts
+                sx, sy = proj(pts[:, 0], pts[:, 1], pts[:, 2])
+                cr.move_to(sx[0], sy[0])
+                for x, y in zip(sx[1:], sy[1:]):
+                    cr.line_to(x, y)
+                cr.stroke()
+            if self.chk_rapid.get_active():
+                safe = self.settings["safe_z"]
+                cr.set_source_rgba(1, 0.2, 0.2, 0.7)
+                cr.set_dash([4, 3])
+                for p0, p1 in zip(polys[:-1], polys[1:]):
+                    a, b = p0.pts[-1], p1.pts[0]
+                    xs = np.array([a[0], a[0], b[0], b[0]])
+                    ys = np.array([a[1], a[1], b[1], b[1]])
+                    zs = np.array([a[2], safe, safe, min(p1.approach, safe)])
+                    sx, sy = proj(xs, ys, zs)
+                    cr.move_to(sx[0], sy[0])
+                    for x, y in zip(sx[1:], sy[1:]):
+                        cr.line_to(x, y)
+                cr.stroke()
+                cr.set_dash([])
 
     def on_press(self, _w, ev):
         if not self.is3d() or self.grid is None:
