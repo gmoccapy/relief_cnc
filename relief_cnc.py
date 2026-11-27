@@ -913,7 +913,15 @@ def link_polys(polys, grid, comp, max_link):
         (i1, j1), (i2, j2) = cur.end, p.start
         dist = math.hypot((i2 - i1) * grid.ry, (j2 - j1) * grid.rx)
         if max_link > 0 and dist <= max_link:
-            zl = float(comp[min(i1, i2):max(i1, i2) + 1, min(j1, j2):max(j1, j2) + 1].max())
+            # Rechteck aus den echten Endpunkten (auf- bzw. abgerundet), damit auch
+            # Zellen zwischen Rasterpunkten vollständig erfasst werden
+            ia, ja = grid.to_index(cur.pts[-1, 0], cur.pts[-1, 1])
+            ib, jb = grid.to_index(p.pts[0, 0], p.pts[0, 1])
+            r0 = max(0, int(math.floor(min(ia, ib, i1, i2))))
+            r1 = min(grid.ny - 1, int(math.ceil(max(ia, ib, i1, i2))))
+            c0 = max(0, int(math.floor(min(ja, jb, j1, j2))))
+            c1 = min(grid.nx - 1, int(math.ceil(max(ja, jb, j1, j2))))
+            zl = float(comp[r0:r1 + 1, c0:c1 + 1].max())
             zl = max(zl, p.floor, cur.floor, cur.pts[-1, 2], p.pts[0, 2])
             link = np.array([[cur.pts[-1, 0], cur.pts[-1, 1], zl],
                              [p.pts[0, 0], p.pts[0, 1], zl]])
@@ -1185,6 +1193,68 @@ def _order_loops(loops, pos):
     return out, pos
 
 
+def _flat_contour_paths(g, comp, flat, step, m, has_mask, top, pos):
+    """Flache Bereiche umrissparallel: Ringe parallel zum Umriss, nur dort
+    abgefahren, wo die Fläche flach ist."""
+    if has_mask:
+        sd = signed_distance(g.mask, g.rx, g.ry)
+        off = 0
+    else:                                          # Rechteck: Umriss = Rasterrand
+        pad = 2
+        m0 = np.pad(np.ones(comp.shape, bool), pad, constant_values=False)
+        sd = signed_distance(m0, g.rx, g.ry)
+        off = pad
+    levels = []
+    lv = top
+    while lv > float(sd.min()):
+        levels.append(lv)
+        lv -= step
+    min_pts = max(3, int(1.0 / min(g.rx, g.ry)))
+    out = []
+    for lv in levels:
+        segs = []
+        for L in marching_loops(sd - lv):
+            L = L - off
+            L[:, 0] = np.clip(L[:, 0], 0, g.ny - 1)
+            L[:, 1] = np.clip(L[:, 1], 0, g.nx - 1)
+            fl = flat[np.round(L[:, 0]).astype(int), np.round(L[:, 1]).astype(int)]
+            if fl.all():
+                segs.append(np.vstack((L, L[:1])))
+                continue
+            if not fl.any():
+                continue
+            k0 = int(np.argmin(fl))                # an einer nicht flachen Stelle beginnen
+            L, fl = np.roll(L, -k0, axis=0), np.roll(fl, -k0)
+            for a, b in runs_of(fl, 2, 0):
+                if b - a + 1 >= min_pts:
+                    segs.append(L[a:b + 1])
+        # Reihenfolge: jeweils das nächstgelegene Stück, ggf. umgedreht
+        while segs:
+            if pos is None:
+                k, rev = 0, False
+            else:
+                best = None
+                for si, S in enumerate(segs):
+                    for rv, P in ((False, S[0]), (True, S[-1])):
+                        d2 = (P[0] - pos[0]) ** 2 + (P[1] - pos[1]) ** 2
+                        if best is None or d2 < best[0]:
+                            best = (d2, si, rv)
+                _, k, rev = best
+            S = segs.pop(k)
+            if rev:
+                S = S[::-1]
+            x = S[:, 1] * g.rx - g.ox
+            y = (g.ny - 1 - S[:, 0]) * g.ry - g.oy
+            z = loop_z(comp, S)
+            pts = simplify3d(np.column_stack((x, y, z)), max(0.5 * m["tol"], 0.002))
+            pts = lift_to_surface(pts, g, comp)
+            out.append(Poly(pts, (int(round(S[0, 0])), int(round(S[0, 1]))),
+                            (int(round(S[-1, 0])), int(round(S[-1, 1]))), -1e9,
+                            float(z[0]) + m["clearance"]))
+            pos = (S[-1, 0], S[-1, 1])
+    return out
+
+
 def finishing_waterline(grid0, s, m, progress, tool):
     """Höhenlinien (Wasserlinien): in dünnen Z-Stufen werden die Linien gleicher
     Höhe der werkzeugkorrigierten Fläche abgefahren – die Bahnen folgen damit
@@ -1240,12 +1310,18 @@ def finishing_waterline(grid0, s, m, progress, tool):
             polys.append(Poly(pts, ij, ij, -1e9, float(z[0]) + m["clearance"]))
         if n % 3 == 0:
             progress(0.25 + 0.6 * n / max(1, len(levels)), "Schlichten: Höhenlinien …")
-    if s["f_flat"]:
+    flat = None
+    if s["f_flat"] != "none":
         # flache Bereiche: Steigung so gering, dass Höhenlinien > Bahnabstand auseinander
         gy, gx = np.gradient(comp, g.ry, g.rx)
         flat = np.hypot(gx, gy) < dz / step
         if allowed is not None:
             flat &= allowed
+    if s["f_flat"] == "contour":
+        polys.extend(_flat_contour_paths(g, comp, flat, step, m, allowed is not None,
+                                         groove_width(s) if allowed is not None else 0.0, pos))
+        progress(0.95, "Schlichten: flache Bereiche …")
+    elif s["f_flat"] == "raster":
         gap = int(round(1.0 / g.rx))
         flip = False
         for I, J in line_indices(g, "x", step):
@@ -1687,7 +1763,8 @@ PAGES = [
         ("f_zigzag", "Zickzack (gleich- und gegenlauf)", "bool", True),
         ("f_stepover", "Bahnabstand [mm]", "num", 0.3, 0.01, 20, 0.05, 3),
         ("f_zstep", "Höhenabstand Höhenlinien [mm]", "num", 0.1, 0.01, 5, 0.01, 3),
-        ("f_flat", "Flache Bereiche zusätzlich rastern", "bool", True),
+        ("f_flat", "Flache Bereiche", "combo", "raster",
+         [("raster", "Raster (X)"), ("contour", "Umrissparallel"), ("none", "Nicht bearbeiten")]),
         ("_h", "Technologie"),
         ("f_rpm", "Drehzahl [1/min]", "int", 20000, 0, 100000, 500, 0),
         ("f_feed", "Vorschub [mm/min]", "num", 1500, 1, 50000, 50, 0),
@@ -1758,6 +1835,7 @@ class ReliefApp(Gtk.Window):
         self.gray = None
         self.alpha = None
         self.src_path = None
+        self.project_path = None
         self.grid = None
         self.grid_version = 0
         self.shade = None
@@ -1780,6 +1858,22 @@ class ReliefApp(Gtk.Window):
         self.set_titlebar(hb)
         b_open = Gtk.Button(label="Bild öffnen …")
         b_open.connect("clicked", self.on_open)
+        proj = Gtk.MenuButton(label="Projekt ▾")
+        pmenu = Gtk.Menu()
+        accel = Gtk.AccelGroup()
+        self.add_accel_group(accel)
+        for lbl, cb, key in (("Projekt öffnen …", self.on_project_open, "o"),
+                             ("Projekt speichern", self.on_project_save, "s"),
+                             ("Projekt speichern unter …", self.on_project_save_as, None)):
+            mi = Gtk.MenuItem(label=lbl)
+            mi.connect("activate", cb)
+            if key:
+                mi.add_accelerator("activate", accel, Gdk.keyval_from_name(key),
+                                   Gdk.ModifierType.CONTROL_MASK, Gtk.AccelFlags.VISIBLE)
+            pmenu.append(mi)
+        pmenu.show_all()
+        proj.set_popup(pmenu)
+        hb.pack_start(proj)
         hb.pack_start(b_open)
         self.b_calc = Gtk.Button(label="Werkzeugwege berechnen")
         self.b_calc.connect("clicked", self.on_calc)
@@ -1830,14 +1924,19 @@ class ReliefApp(Gtk.Window):
         self.zscale.connect("value-changed", lambda *_: self.area.queue_draw())
         self.zscale_box.pack_start(self.zscale, False, False, 0)
         bar.pack_start(self.zscale_box, False, False, 0)
-        self.chk_rough = Gtk.CheckButton(label="Schruppen")
-        self.chk_finish = Gtk.CheckButton(label="Schlichten")
-        self.chk_contour = Gtk.CheckButton(label="Kontur")
-        self.chk_rapid = Gtk.CheckButton(label="Eilgänge")
-        for c in (self.chk_rough, self.chk_finish, self.chk_contour, self.chk_rapid):
+        self.chk_rough = Gtk.Switch()
+        self.chk_finish = Gtk.Switch()
+        self.chk_contour = Gtk.Switch()
+        self.chk_rapid = Gtk.Switch()
+        for c, lbl in ((self.chk_rough, "Schruppen"), (self.chk_finish, "Schlichten"),
+                       (self.chk_contour, "Kontur"), (self.chk_rapid, "Eilgänge")):
             c.set_active(c is not self.chk_rapid)
-            c.connect("toggled", lambda *_: self.area.queue_draw())
-            bar.pack_start(c, False, False, 0)
+            c.set_valign(Gtk.Align.CENTER)
+            c.connect("notify::active", lambda *_: self.area.queue_draw())
+            bx = Gtk.Box(spacing=4)
+            bx.pack_start(c, False, False, 0)
+            bx.pack_start(Gtk.Label(label=lbl), False, False, 0)
+            bar.pack_start(bx, False, False, 0)
         right.pack_start(bar, False, False, 0)
 
         self.area = Gtk.DrawingArea()
@@ -1892,7 +1991,10 @@ class ReliefApp(Gtk.Window):
         self.update_sensitivity()
         self.show_all()
         if initial:
-            self.open_image(initial)
+            if initial.lower().endswith(".rcnc"):
+                self.load_project(initial)
+            else:
+                self.open_image(initial)
 
     # ---------- Einstellungsseiten ----------
     @staticmethod
@@ -1916,10 +2018,13 @@ class ReliefApp(Gtk.Window):
                 continue
             label, typ = it[1], it[2]
             if typ == "bool":
-                w = Gtk.CheckButton(label=label)
+                w = Gtk.Switch()
                 w.set_active(bool(self.settings[key]))
-                w.connect("toggled", self.on_setting, key)
-                grid.attach(w, 0, row, 2, 1)
+                w.set_halign(Gtk.Align.START)
+                w.set_valign(Gtk.Align.CENTER)
+                w.connect("notify::active", lambda sw, _p, k=key: self.on_setting(sw, k))
+                grid.attach(self.field_label(label), 0, row, 1, 1)
+                grid.attach(w, 1, row, 1, 1)
             elif typ == "action":
                 box = Gtk.Box(spacing=4)
                 sp = Gtk.SpinButton.new_with_range(1, 10000, 5)
@@ -2090,7 +2195,7 @@ class ReliefApp(Gtk.Window):
         else:
             dlg.destroy()
 
-    def open_image(self, path):
+    def open_image(self, path, keep_size=False):
         try:
             self.gray, self.alpha = load_image(path)
         except Exception as e:
@@ -2098,8 +2203,8 @@ class ReliefApp(Gtk.Window):
             return
         self.src_path = path
         self.pix_cache.pop("orig", None)
-        self.get_titlebar().set_subtitle(os.path.basename(path))
-        if self.settings["lock"]:
+        self.update_title()
+        if self.settings["lock"] and not keep_size:
             self.set_widget("height", round(self.settings["width"] * self.aspect(), 2))
         self.rebuild()
 
@@ -2630,22 +2735,153 @@ class ReliefApp(Gtk.Window):
         d.run()
         d.destroy()
 
+    @staticmethod
+    def clean_settings(data):
+        """Nur bekannte Schlüssel mit passendem Typ übernehmen (ältere Dateien)."""
+        d = defaults()
+        out = {}
+        for k, v in data.items():
+            if k not in d:
+                continue
+            if type(v) is type(d[k]):
+                out[k] = v
+            elif isinstance(d[k], float) and isinstance(v, int) and not isinstance(v, bool):
+                out[k] = float(v)
+        return out
+
     def load_config(self):
         try:
             with open(CONFIG_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-            d = defaults()
-            out = {}
-            for k, v in data.items():
-                if k not in d:
-                    continue
-                if type(v) is type(d[k]):
-                    out[k] = v
-                elif isinstance(d[k], float) and isinstance(v, int) and not isinstance(v, bool):
-                    out[k] = float(v)
-            return out
+                return self.clean_settings(json.load(f))
         except Exception:
             return {}
+
+    # ---------- Projekte ----------
+    def project_filter(self, dlg):
+        flt = Gtk.FileFilter()
+        flt.set_name("ReliefCNC-Projekt (*.rcnc)")
+        flt.add_pattern("*.rcnc")
+        dlg.add_filter(flt)
+
+    def on_project_open(self, *_):
+        dlg = Gtk.FileChooserDialog(title="Projekt öffnen", parent=self,
+                                    action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons("_Abbrechen", Gtk.ResponseType.CANCEL, "_Öffnen", Gtk.ResponseType.ACCEPT)
+        self.project_filter(dlg)
+        if self.project_path:
+            dlg.set_current_folder(os.path.dirname(self.project_path))
+        path = dlg.get_filename() if dlg.run() == Gtk.ResponseType.ACCEPT else None
+        dlg.destroy()
+        if path:
+            self.load_project(path)
+
+    def on_project_save(self, *_):
+        if self.project_path:
+            self.save_project(self.project_path)
+        else:
+            self.on_project_save_as()
+
+    def on_project_save_as(self, *_):
+        base = os.path.splitext(os.path.basename(self.project_path or self.src_path or "relief"))[0]
+        dlg = Gtk.FileChooserDialog(title="Projekt speichern", parent=self,
+                                    action=Gtk.FileChooserAction.SAVE)
+        dlg.add_buttons("_Abbrechen", Gtk.ResponseType.CANCEL, "_Speichern", Gtk.ResponseType.ACCEPT)
+        dlg.set_do_overwrite_confirmation(True)
+        dlg.set_current_name(base + ".rcnc")
+        folder = self.project_path or self.src_path
+        if folder:
+            dlg.set_current_folder(os.path.dirname(os.path.abspath(folder)))
+        self.project_filter(dlg)
+        path = dlg.get_filename() if dlg.run() == Gtk.ResponseType.ACCEPT else None
+        dlg.destroy()
+        if path:
+            if not path.lower().endswith(".rcnc"):
+                path += ".rcnc"
+            self.save_project(path)
+
+    @staticmethod
+    def _rel(path, start):
+        try:
+            return os.path.relpath(path, start)
+        except ValueError:                    # anderes Laufwerk (Windows)
+            return None
+
+    def save_project(self, path):
+        pdir = os.path.dirname(os.path.abspath(path))
+        st = dict(self.settings)
+        data = {
+            "app": APP_NAME, "version": 1,
+            "image": os.path.abspath(self.src_path) if self.src_path else None,
+            "image_rel": self._rel(os.path.abspath(self.src_path), pdir) if self.src_path else None,
+            "dxf_rel": self._rel(os.path.abspath(st["dxf_file"]), pdir) if st.get("dxf_file") else None,
+            "camera": self.cam,
+            "settings": st,
+        }
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=1, ensure_ascii=False)
+        except Exception as e:
+            self.error("Projekt konnte nicht gespeichert werden:\n%s" % e)
+            return
+        self.project_path = path
+        self.update_title()
+        self.set_status("Projekt gespeichert: %s" % path)
+
+    def load_project(self, path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("app") != APP_NAME:
+                raise ValueError("keine ReliefCNC-Projektdatei")
+        except Exception as e:
+            self.error("Projekt konnte nicht geöffnet werden:\n%s" % e)
+            return
+        pdir = os.path.dirname(os.path.abspath(path))
+
+        def resolve(rel, absolute):
+            for p in ((os.path.join(pdir, rel) if rel else None), absolute):
+                if p and os.path.isfile(p):
+                    return os.path.normpath(p)
+            return None
+
+        st = defaults()
+        st.update(self.clean_settings(data.get("settings", {})))
+        missing = []
+        if st.get("dxf_file"):
+            dxf = resolve(data.get("dxf_rel"), st["dxf_file"])
+            if dxf:
+                st["dxf_file"] = dxf
+            else:
+                missing.append("DXF: " + st["dxf_file"])
+        for k in self.widgets:
+            if k in st:
+                self.set_widget(k, st[k])
+        self.settings.update(st)
+        cam = data.get("camera")
+        if isinstance(cam, dict) and {"az", "el", "zoom", "pan"} <= set(cam):
+            self.cam = dict(cam, pan=list(cam["pan"]))
+        self.project_path = path
+        self.paths.clear()
+        img = resolve(data.get("image_rel"), data.get("image"))
+        if img:
+            self.open_image(img, keep_size=True)
+        elif data.get("image"):
+            missing.append("Bild: " + data["image"])
+        self.update_sensitivity()
+        self.update_title()
+        self.area.queue_draw()
+        if missing:
+            self.error("Projekt geöffnet, aber nicht gefunden:\n" + "\n".join(missing))
+        else:
+            self.set_status("Projekt geöffnet: %s" % path)
+
+    def update_title(self):
+        parts = []
+        if self.project_path:
+            parts.append(os.path.basename(self.project_path))
+        if self.src_path:
+            parts.append(os.path.basename(self.src_path))
+        self.get_titlebar().set_subtitle(" – ".join(parts))
 
     def on_quit(self, *_):
         try:

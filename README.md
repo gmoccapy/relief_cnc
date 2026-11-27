@@ -64,7 +64,8 @@ python3 relief_cnc.py [bild.png]
    * **Höhenlinien (Reliefkonturen)**: Der Fräser fährt in dünnen Z-Stufen („Höhenabstand“) die
      Linien gleicher Höhe ab. Die Bahnen folgen damit allen Formen im Relief, beim Auto z. B.
      Karosserie, Räder, Scheiben. Weil Höhenlinien auf flachen Flächen weit auseinanderliegen,
-     werden diese Bereiche optional zusätzlich gerastert („Flache Bereiche zusätzlich rastern“).
+     werden diese Bereiche zusätzlich bearbeitet („Flache Bereiche“: Raster in X,
+     umrissparallel oder gar nicht).
    * **Umrissparallel**: Ringbahnen parallel zum äußeren Umriss, von außen nach innen (beim Kreis
      konzentrische Kreise).
 
@@ -89,6 +90,14 @@ python3 relief_cnc.py [bild.png]
 
 In der Vorschau lassen sich Schrupp-, Schlicht- und Konturbahnen sowie die Eilgänge einzeln
 ein- und ausblenden. Die Eilgänge zeigen den Weg aller berechneten Bearbeitungen.
+
+## Projekte
+
+Über **Projekt ▾** (oder Strg+O / Strg+S) werden alle Einstellungen zusammen mit Bild, DXF-Datei
+und 3D-Ansicht als `.rcnc`-Datei gespeichert und wieder geöffnet. Bild und DXF werden relativ
+zum Projekt gespeichert. Liegen sie im selben Ordner wie das Projekt, kann der ganze Ordner
+verschoben oder auf einen anderen Rechner kopiert werden. Ein Projekt lässt sich auch direkt
+starten: `python3 relief_cnc.py mein_projekt.rcnc`.
 
 ## Technik
 
