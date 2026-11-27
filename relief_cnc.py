@@ -49,22 +49,31 @@ class Cancelled(Exception):
 #  Bild -> Höhenkarte
 # ---------------------------------------------------------------------------
 
-def load_gray(path):
-    """Lädt ein Bild und liefert ein PIL-Bild im Modus 'F' mit Werten 0..1."""
+def load_image(path):
+    """Lädt ein Bild. Liefert (grau, alpha): PIL-Bilder im Modus 'F' mit Werten
+    0..1; alpha ist None, wenn das Bild keine Transparenz enthält."""
     img = Image.open(path)
     img.load()
     if img.mode in ("I", "I;16", "I;16B", "I;16L", "F"):
         a = np.array(img, dtype=np.float64)
         lo, hi = float(a.min()), float(a.max())
         a = (a - lo) / (hi - lo) if hi > lo else np.zeros_like(a)
-        return Image.fromarray(a.astype(np.float32), "F")
+        return Image.fromarray(a.astype(np.float32), "F"), None
+    alpha = None
     if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and
                                            "transparency" in img.info):
         img = img.convert("RGBA")
+        al = np.asarray(img.getchannel("A"), dtype=np.float32) / 255.0
+        if al.min() < 0.99:
+            alpha = Image.fromarray(al, "F")
         bg = Image.new("RGBA", img.size, (0, 0, 0, 255))   # transparent = tief
         img = Image.alpha_composite(bg, img)
     a = np.asarray(img.convert("L"), dtype=np.float32) / 255.0
-    return Image.fromarray(a, "F")
+    return Image.fromarray(a, "F"), alpha
+
+
+def load_gray(path):
+    return load_image(path)[0]
 
 
 def gaussian_blur(a, sy, sx):
@@ -97,6 +106,7 @@ class Grid:
 
     def __init__(self, z, width, height, depth, origin):
         self.z = z
+        self.mask = None          # None = Rechteck, sonst bool-Array (True = Werkstück)
         self.ny, self.nx = z.shape
         self.width = width
         self.height = height
@@ -120,16 +130,73 @@ class Grid:
         return i, j
 
 
-def build_heightmap(gray, s):
+def chamfer_distance(mask, rx, ry):
+    """Abstand [mm] jedes Punktes zum nächsten True-Punkt der Maske."""
+    if not mask.any():
+        return np.full(mask.shape, 1e9)
+    return _cone_cut(np.where(mask, 0.0, 1e9), rx, ry, 1.0)
+
+
+def fill_outside(a, mask):
+    """Setzt Werte außerhalb der Maske auf den nächstgelegenen Innenwert,
+    damit Filter am Rand nicht den Hintergrund einmischen."""
+    if mask.all() or not mask.any():
+        return a
+    if ndi is not None:
+        idx = ndi.distance_transform_edt(~mask, return_distances=False, return_indices=True)
+        return a[tuple(idx)]
+    out = a.copy()
+    out[~mask] = a[mask].mean()
+    return out
+
+
+def compute_mask(a, alpha, s, rx, ry):
+    """Grundform: None (Rechteck) oder bool-Array, True = gehört zum Werkstück."""
+    shape = s["shape"]
+    ny, nx = a.shape
+    if shape == "rect":
+        return None
+    if shape == "ellipse":
+        yy, xx = np.mgrid[0:ny, 0:nx]
+        u = (xx - (nx - 1) / 2) / ((nx - 1) / 2)
+        v = (yy - (ny - 1) / 2) / ((ny - 1) / 2)
+        m = u * u + v * v <= 1.0 + 1e-9
+    elif shape == "alpha":
+        if alpha is None:
+            return None
+        m = alpha >= 0.5
+    else:   # "white": heller Hintergrund, der mit dem Bildrand verbunden ist
+        bg = a >= s["bg_thresh"]
+        if ndi is not None:
+            lab, _ = ndi.label(bg)
+            edge = np.unique(np.concatenate((lab[0], lab[-1], lab[:, 0], lab[:, -1])))
+            edge = edge[edge > 0]
+            bg = np.isin(lab, edge)
+        m = ~bg
+    if s["shrink"] > 0 and m.any() and not m.all():
+        m = m & (chamfer_distance(~m, rx, ry) > s["shrink"] - 1e-9)
+    if not m.any():
+        return None
+    return m
+
+
+def build_heightmap(gray, s, alpha=None):
     W, H, res = s["width"], s["height"], s["res"]
     nx = max(2, int(round(W / res)) + 1)
     ny = max(2, int(round(H / res)) + 1)
     g = gray
     if s["mirror"]:
         g = g.transpose(Image.FLIP_LEFT_RIGHT)
+        if alpha is not None:
+            alpha = alpha.transpose(Image.FLIP_LEFT_RIGHT)
     g = g.resize((nx, ny), Image.BICUBIC)
     a = np.asarray(g, dtype=np.float64).clip(0.0, 1.0)
+    if alpha is not None:
+        alpha = np.asarray(alpha.resize((nx, ny), Image.BILINEAR), dtype=np.float64)
     rmin = min(W / (nx - 1), H / (ny - 1))
+    mask = compute_mask(a, alpha, s, W / (nx - 1), H / (ny - 1))
+    if mask is not None:
+        a = fill_outside(a, mask)
     if s["median"] > 0:                       # Entrauschen: entfernt Einzelspitzen
         k = max(3, int(round(s["median"] / rmin)) | 1)
         if ndi is not None:
@@ -141,7 +208,8 @@ def build_heightmap(gray, s):
     if s["blur"] > 0:
         a = gaussian_blur(a, s["blur"] / (H / (ny - 1)), s["blur"] / (W / (nx - 1)))
     if s["normalize"]:
-        lo, hi = a.min(), a.max()
+        ins = a[mask] if mask is not None else a
+        lo, hi = ins.min(), ins.max()
         if hi - lo > 1e-9:
             a = (a - lo) / (hi - lo)
     if s["invert"]:
@@ -151,7 +219,12 @@ def build_heightmap(gray, s):
     z = (a - 1.0) * s["depth"]               # weiß = 0, schwarz = -Tiefe
     if 0 < s["slope"] < 90:
         z = limit_slope(z, W / (nx - 1), H / (ny - 1), s["slope"], s["slope_mode"])
-    return Grid(z, W, H, s["depth"], s["origin"])
+    z = np.clip(z, -s["depth"], 0.0)
+    if mask is not None:
+        z[~mask] = -s["depth"]
+    grid = Grid(z, W, H, s["depth"], s["origin"])
+    grid.mask = mask
+    return grid
 
 
 def _cone_cut(z, rx, ry, k):
@@ -243,6 +316,10 @@ def render3d(grid, base, W, H, az, el, zoom=1.0, pan=(0.0, 0.0), zscale=1.0, gra
     fj = X / grid.rx
     fi = (grid.ny - 1) - Y / grid.ry
     Z, inside = _bilinear(grid.z, fi, fj, zb)
+    if grid.mask is not None:
+        mval, _ = _bilinear(grid.mask.astype(np.float32), fi, fj, 0.0)
+        inside &= mval >= 0.5
+        Z = np.where(inside, Z, zb)
     Z = Z * zscale
     ytop = H / 2 + pan[1] - s * (vs * se + (Z - cz) * ce)
     # Sichtbarkeit: Zeilen von vorn nach hinten, laufendes Minimum der Bildschirmhöhe
@@ -459,6 +536,27 @@ def link_polys(polys, grid, comp, max_link):
     return out
 
 
+def cam_grid(grid, band):
+    """Für die Bahnberechnung: Außerhalb der Grundform bleibt das Rohteil stehen
+    (Z = 0); nur ein Ring der Breite 'band' um die Form wird auf Relieftiefe
+    gefräst. Liefert (Grid, erlaubte Werkzeugmittelpunkte oder None)."""
+    if grid.mask is None:
+        return grid, None
+    import copy
+    g = copy.copy(grid)
+    dist = chamfer_distance(grid.mask, grid.rx, grid.ry)
+    z = grid.z.copy()
+    z[dist > band] = 0.0
+    g.z = z
+    return g, dist <= band
+
+
+def groove_width(s):
+    d = [s["r_dia"]] if s["r_enable"] else []
+    d += [s["f_dia"]] if s["f_enable"] else []
+    return max(d or [1.0]) + 1.0
+
+
 def directions(code):
     return {"x": ["x"], "y": ["y"], "xy": ["x", "y"]}[code]
 
@@ -466,6 +564,7 @@ def directions(code):
 def finishing_paths(grid, s, m, progress):
     tool = {"type": s["f_tool"], "dia": s["f_dia"], "angle": s["f_angle"]}
     progress(0.0, "Schlichten: Werkzeugkorrektur …")
+    grid, allowed = cam_grid(grid, groove_width(s))
     comp = compensate(grid, tool, 0.0, lambda f, t: progress(0.4 * f, t))
     result = []
     dirs = directions(s["f_dir"])
@@ -473,22 +572,33 @@ def finishing_paths(grid, s, m, progress):
         lines = line_indices(grid, d, s["f_stepover"])
         polys = []
         for k, (I, J) in enumerate(lines):
-            if s["f_zigzag"] and k % 2 == 1:
-                I, J = I[::-1], J[::-1]
-            Z = comp[I, J]
-            polys.append(make_poly(grid, I, J, Z, -1e9,
-                                   float(Z[0]) + m["clearance"], m["tol"]))
+            rev = s["f_zigzag"] and k % 2 == 1
+            if allowed is None:
+                segs = [(0, len(I) - 1)]
+            else:
+                segs = runs_of(allowed[I, J], 0, 0)
+            if rev:
+                segs = segs[::-1]
+            for a, b in segs:
+                Ii, Jj = I[a:b + 1], J[a:b + 1]
+                if rev:
+                    Ii, Jj = Ii[::-1], Jj[::-1]
+                Z = comp[Ii, Jj]
+                polys.append(make_poly(grid, Ii, Jj, Z, -1e9,
+                                       float(Z[0]) + m["clearance"], m["tol"]))
             if k % 20 == 0:
                 progress(0.4 + 0.6 * (dn + k / len(lines)) / len(dirs),
                          "Schlichten: Bahnen …")
         result.extend(link_polys(polys, grid, comp,
-                                 3.0 * s["f_stepover"] + 1e-6 if s["f_zigzag"] else 0))
+                                 max(3.0 * s["f_stepover"], 2.0 * s["f_dia"]) + 1e-6
+                                 if s["f_zigzag"] else 0))
     return result
 
 
 def roughing_paths(grid, s, m, progress):
     tool = {"type": s["r_tool"], "dia": s["r_dia"], "angle": 90.0}
     progress(0.0, "Schruppen: Werkzeugkorrektur …")
+    grid, allowed = cam_grid(grid, groove_width(s))
     comp = compensate(grid, tool, max(0.0, s["r_allow"]), lambda f, t: progress(0.3 * f, t))
     zbot = float(comp.min())
     levels = []
@@ -518,6 +628,8 @@ def roughing_paths(grid, s, m, progress):
                 c = comp[I, J]
                 t = np.maximum(c, level)
                 mask = t < prev - 1e-4
+                if allowed is not None:
+                    mask &= allowed[I, J]
                 if not mask.any():
                     continue
                 segs = runs_of(mask, gap_px, ext_px)
@@ -660,29 +772,42 @@ def write_gcode(path, ops, s, m, grid, src_name):
 
 
 def write_stl(path, grid, base, step=1):
-    """Geschlossener (wasserdichter) Körper: Relief + Seiten + Boden."""
+    """Geschlossener (wasserdichter) Körper: Relief + Seiten + Boden.
+    Bei einer Grundform (Maske) folgen Sockel und Seitenwände deren Umriss."""
     step = max(1, int(step))
     rows = np.unique(np.append(np.arange(0, grid.ny, step), grid.ny - 1))
     cols = np.unique(np.append(np.arange(0, grid.nx, step), grid.nx - 1))
     zt = grid.z[np.ix_(rows, cols)] + grid.depth + base
     X, Y = np.meshgrid(grid.xw(cols), grid.yw(rows))
     V = np.dstack((X, Y, zt))
-    a, b = V[:-1, :-1], V[1:, :-1]
-    c, d = V[:-1, 1:], V[1:, 1:]
-    tris = [np.stack((a, b, c), axis=-2).reshape(-1, 3, 3),
-            np.stack((c, b, d), axis=-2).reshape(-1, 3, 3)]
-    # Randschleife gegen den Uhrzeigersinn (von oben gesehen)
-    loop = np.concatenate((V[-1, :, :], V[::-1, -1, :][1:], V[0, ::-1, :][1:],
-                           V[:, 0, :][1:]))
-    P, Q = loop[:-1], loop[1:]
-    Pb, Qb = P.copy(), Q.copy()
-    Pb[:, 2] = 0.0
-    Qb[:, 2] = 0.0
+    if grid.mask is None:
+        M = np.ones(zt.shape, bool)
+    else:
+        M = grid.mask[np.ix_(rows, cols)]
+    ny, nx = zt.shape
+    idx = np.arange(ny * nx).reshape(ny, nx)
+    ia, ib, ic, id_ = idx[:-1, :-1], idx[1:, :-1], idx[:-1, 1:], idx[1:, 1:]
+    ma, mb, mc, md = M[:-1, :-1], M[1:, :-1], M[:-1, 1:], M[1:, 1:]
+    # Diagonale je Zelle so wählen, dass bei 3 inneren Ecken das Dreieck entsteht
+    alt = (ma & md) & (mb ^ mc)
+    t1 = np.where(alt[..., None], np.stack((ia, ib, id_), -1), np.stack((ia, ib, ic), -1))
+    t2 = np.where(alt[..., None], np.stack((ia, id_, ic), -1), np.stack((ic, ib, id_), -1))
+    Mf = M.ravel()
+    F = np.concatenate((t1.reshape(-1, 3), t2.reshape(-1, 3)))
+    F = F[Mf[F].all(axis=1)]
+    Vf = V.reshape(-1, 3)
+    Vb = Vf.copy()
+    Vb[:, 2] = 0.0
+    tris = [Vf[F], Vb[F[:, ::-1]]]
+    # Randkanten = Kanten, die nur in einem Dreieck vorkommen -> Seitenwand
+    E = np.concatenate((F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]))
+    key = np.minimum(E[:, 0], E[:, 1]) * (ny * nx) + np.maximum(E[:, 0], E[:, 1])
+    _, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+    B = E[cnt[inv] == 1]
+    P, Q = Vf[B[:, 0]], Vf[B[:, 1]]
+    Pb, Qb = Vb[B[:, 0]], Vb[B[:, 1]]
     tris.append(np.stack((Pb, Qb, Q), axis=1))
     tris.append(np.stack((Pb, Q, P), axis=1))
-    C = np.array([X.mean(), Y.mean(), 0.0])
-    Cb = np.broadcast_to(C, Pb.shape)
-    tris.append(np.stack((Cb, Qb, Pb), axis=1))
     T = np.concatenate(tris).astype(np.float32)
     n = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
     ln = np.linalg.norm(n, axis=1, keepdims=True)
@@ -729,6 +854,12 @@ PAGES = [
          [("mid", "Mittig (Kontur bleibt)"), ("cut", "Spitzen abtragen"),
           ("add", "Material ergänzen")]),
         ("mirror", "Horizontal spiegeln", "bool", False),
+        ("_h", "Grundform / Umriss"),
+        ("shape", "Grundform", "combo", "rect",
+         [("rect", "Rechteck (ganzes Bild)"), ("ellipse", "Kreis / Ellipse"),
+          ("white", "Weißen Hintergrund entfernen"), ("alpha", "Aus Transparenz (Alphakanal)")]),
+        ("bg_thresh", "Schwelle weißer Hintergrund", "num", 0.92, 0.5, 1.0, 0.01, 2),
+        ("shrink", "Umriss verkleinern [mm]", "num", 0.3, 0, 20, 0.1, 2),
         ("_h", "Nullpunkt"),
         ("origin", "Nullpunkt XY", "combo", "ll", [("ll", "Unten links"), ("center", "Mitte")]),
         ("zzero", "Nullpunkt Z", "combo", "top", [("top", "Werkstückoberfläche"),
@@ -785,7 +916,8 @@ PAGES = [
     ]),
 ]
 
-RELIEF_KEYS = {"width", "height", "res", "depth", "invert", "normalize", "gamma",
+RELIEF_KEYS = {"shape", "bg_thresh", "shrink",
+               "width", "height", "res", "depth", "invert", "normalize", "gamma",
                "blur", "mirror", "origin", "median", "slope", "slope_mode"}
 MACHINE_KEYS = ("safe_z", "clearance", "tol", "rapid", "g64", "g43",
                 "coolant", "dwell", "home_end")
@@ -812,6 +944,7 @@ class ReliefApp(Gtk.Window):
         self.connect("delete-event", self.on_quit)
 
         self.gray = None
+        self.alpha = None
         self.src_path = None
         self.grid = None
         self.grid_version = 0
@@ -1054,6 +1187,9 @@ class ReliefApp(Gtk.Window):
                 self.widgets[k][0].set_sensitive(s["f_enable"])
         if "f_angle" in self.widgets:
             self.widgets["f_angle"][0].set_sensitive(s["f_enable"] and s["f_tool"] == "vbit")
+        if "bg_thresh" in self.widgets:
+            self.widgets["bg_thresh"][0].set_sensitive(s["shape"] == "white")
+            self.widgets["shrink"][0].set_sensitive(s["shape"] != "rect")
         has = self.grid is not None
         self.b_calc.set_sensitive(has and not self.busy)
         self.exp_button.set_sensitive(has and not self.busy)
@@ -1086,7 +1222,7 @@ class ReliefApp(Gtk.Window):
 
     def open_image(self, path):
         try:
-            self.gray = load_gray(path)
+            self.gray, self.alpha = load_image(path)
         except Exception as e:
             self.error("Bild konnte nicht geladen werden:\n%s" % e)
             return
@@ -1120,7 +1256,7 @@ class ReliefApp(Gtk.Window):
         if n > 25e6:
             self.set_status("Raster zu groß (%.0f Mio. Punkte) – bitte Auflösung vergröbern." % (n / 1e6))
             return False
-        self.grid = build_heightmap(self.gray, s)
+        self.grid = build_heightmap(self.gray, s, self.alpha)
         self.grid_version += 1
         self.shade = hillshade(self.grid)
         gy, gx = np.gradient(self.grid.z, self.grid.ry, self.grid.rx)
@@ -1131,6 +1267,11 @@ class ReliefApp(Gtk.Window):
         self.set_status("Relief %s × %s × %s mm, Raster %d × %d Punkte (%.3f mm)%s"
                         % (fmt(g.width), fmt(g.height), fmt(s["depth"]), g.nx, g.ny,
                            g.rx, "" if ndi else "  –  Hinweis: scipy nicht installiert, Berechnung langsamer"))
+        if s["shape"] == "alpha" and self.alpha is None:
+            self.set_status("Das Bild hat keine Transparenz – Grundform „Aus Transparenz“ "
+                            "wirkt nicht. Tipp: „Weißen Hintergrund entfernen“ verwenden.")
+        elif s["shape"] != "rect" and g.mask is None:
+            self.set_status("Kein Umriss gefunden – es wird das ganze Rechteck verwendet.")
         self.update_sensitivity()
         self.area.queue_draw()
         return False
@@ -1154,6 +1295,8 @@ class ReliefApp(Gtk.Window):
             else:
                 v = self.shade
                 rgb = np.dstack((v * 255, v * 235, v * 205))
+            if g.mask is not None:
+                rgb[~g.mask] = (46, 46, 51)
             rgb = rgb.clip(0, 255).astype(np.uint8)
             stp = max(1, int(math.ceil(max(g.nx, g.ny) / 1600.0)))
             rgb = rgb[::stp, ::stp]

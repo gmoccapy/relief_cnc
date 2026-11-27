@@ -30,6 +30,19 @@ python3 relief_cnc.py [bild.png]
    * *Max. Flankenwinkel*: keine Flanke wird steiler als der eingestellte Winkel, Nadeln werden zu
      druckbaren Kegeln. Modus „Mittig“ lässt die Kontur an ihrem Platz.
    * Startwerte für Fotos: Median 0,5–1 mm, Gauß 0,3–0,6 mm, Flankenwinkel 55–65°.
+   **Grundform / Umriss** (z. B. für runde Medaillen und Plaketten):
+   * *Rechteck*: das ganze Bild.
+   * *Kreis / Ellipse*: in Breite × Höhe eingepasst (bei quadratischem Bild ein Kreis).
+   * *Weißen Hintergrund entfernen*: helle Flächen, die mit dem Bildrand verbunden sind, werden
+     weggeschnitten. Weiße Schrift innerhalb der Form bleibt erhalten. Die Schwelle legt fest,
+     was als „weiß“ gilt.
+   * *Aus Transparenz*: transparente Bildbereiche liegen außerhalb (PNG mit Alphakanal).
+   * *Umriss verkleinern*: schneidet einen schmalen Saum ab, damit helle Kantenpixel keinen
+     erhöhten Rand bilden.
+
+   Im STL folgen Sockel und Seitenwände dem Umriss. Beim Fräsen bleibt das Rohteil außerhalb
+   stehen; nur eine Ringnut (größter Fräserdurchmesser + 1 mm) um die Form wird auf Relieftiefe
+   gefräst, damit sich das Teil anschließend aussägen lässt.
 3. Reiter **Schruppen** / **Schlichten**: Werkzeug, Richtung (X, Y oder kreuzweise),
    Zickzack oder Einwegfräsen, Zustellung, Bahnabstand, Aufmaß, Drehzahl, Vorschübe.
    Die **3D-Ansicht** zeigt das Relief mit Sockel so, wie es gedruckt oder gefräst wird:
